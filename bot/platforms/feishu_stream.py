@@ -33,6 +33,9 @@ import time
 
 logger = logging.getLogger(__name__)
 
+FEISHU_DOMAIN = "https://open.feishu.cn"
+LARK_DOMAIN = "https://open.larksuite.com"
+
 # 尝试导入飞书 SDK
 try:
     import lark_oapi as lark
@@ -47,12 +50,18 @@ try:
         CreateMessageReactionRequestBody,
         EmojiBuilder,
     )
+    from lark_oapi.core.const import (
+        FEISHU_DOMAIN as SDK_FEISHU_DOMAIN,
+        LARK_DOMAIN as SDK_LARK_DOMAIN,
+    )
 
+    FEISHU_DOMAIN = SDK_FEISHU_DOMAIN
+    LARK_DOMAIN = SDK_LARK_DOMAIN
     FEISHU_SDK_AVAILABLE = True
 except ImportError:
     FEISHU_SDK_AVAILABLE = False
-    logger.warning("[Feishu Stream] lark-oapi SDK 未安装，Stream 模式不可用")
-    logger.warning("[Feishu Stream] 请运行: pip install lark-oapi")
+    logger.warning("[Feishu Stream] lark-oapi SDK not installed, Stream mode unavailable")
+    logger.warning("[Feishu Stream] Please run: pip install lark-oapi")
 
 from bot.models import BotMessage, BotResponse, ChatType
 from src.formatters import format_feishu_markdown, chunk_content_by_max_bytes
@@ -67,6 +76,21 @@ _WATCHDOG_GRACE_PERIOD = 300         # 5 min after startup before first check
 _BEIJING_TZ = timezone(timedelta(hours=8))
 
 
+def _resolve_feishu_domain(domain: Optional[str]) -> str:
+    """Resolve the configured Feishu/Lark region to an SDK API domain."""
+    raw_domain = str(domain or "feishu").strip().lower()
+    if raw_domain in ("feishu", FEISHU_DOMAIN.lower()):
+        return FEISHU_DOMAIN
+    if raw_domain in ("lark", LARK_DOMAIN.lower()):
+        return LARK_DOMAIN
+
+    logger.warning(
+        "[Feishu Stream] Invalid FEISHU_DOMAIN=%s, falling back to feishu",
+        raw_domain,
+    )
+    return FEISHU_DOMAIN
+
+
 class FeishuReplyClient:
     """
     飞书消息回复客户端
@@ -74,23 +98,37 @@ class FeishuReplyClient:
     使用飞书 API 发送回复消息。
     """
 
-    def __init__(self, app_id: str, app_secret: str):
+    def __init__(
+            self,
+            app_id: str,
+            app_secret: str,
+            domain: Optional[str] = None
+    ):
         """
         Args:
             app_id: 飞书应用 ID
             app_secret: 飞书应用密钥
+            domain: 飞书 API 区域（feishu/lark）或 SDK API 域名
         """
         if not FEISHU_SDK_AVAILABLE:
             raise ImportError("lark-oapi SDK 未安装")
 
+        config = get_config()
+        configured_domain = (
+            domain
+            if domain is not None
+            else getattr(config, 'feishu_domain', 'feishu')
+        )
+        self._domain = _resolve_feishu_domain(configured_domain)
+
         self._client = lark.Client.builder() \
             .app_id(app_id) \
             .app_secret(app_secret) \
+            .domain(self._domain) \
             .log_level(lark.LogLevel.WARNING) \
             .build()
 
         # 获取配置的最大字节数
-        config = get_config()
         self._max_bytes = getattr(config, 'feishu_max_bytes', 20000)
 
     def add_reaction(self, message_id: str, emoji_type: str = "THUMBSUP") -> bool:
@@ -235,7 +273,7 @@ class FeishuReplyClient:
         content_bytes = len(formatted_text.encode('utf-8'))
         if content_bytes > self._max_bytes:
             logger.info(
-                f"[Feishu Stream] 回复消息内容超长({content_bytes}字节)，将分批发送"
+                f"[Feishu Stream] Reply message content too long ({content_bytes} bytes), sending in chunks"
             )
             return self._send_to_chat_chunked(
                 formatted_text,
@@ -272,7 +310,7 @@ class FeishuReplyClient:
         content_bytes = len(formatted_text.encode('utf-8'))
         if content_bytes > self._max_bytes:
             logger.info(
-                f"[Feishu Stream] 发送消息内容超长({content_bytes}字节)，将分批发送"
+                f"[Feishu Stream] Outbound message content too long ({content_bytes} bytes), sending in chunks"
             )
             return self._send_to_chat_chunked(
                 formatted_text,
@@ -303,7 +341,7 @@ class FeishuReplyClient:
             if send_func(chunk):
                 success_count += 1
             else:
-                logger.error(f"[Feishu Stream] 发送消息失败: {chunk}")
+                logger.error(f"[Feishu Stream] Failed to send message: {chunk}")
             if i < len(chunks) - 1:
                 time.sleep(1)
         return success_count == len(chunks)
@@ -370,7 +408,7 @@ class FeishuStreamHandler:
                 with self._queue_lock:
                     self._active_conversations.discard(conversation_key)
                     self._pending_messages.pop(conversation_key, None)
-                self._logger.error("[Feishu Stream] 无法启动消息处理线程: %s", exc)
+                self._logger.error("[Feishu Stream] Failed to start message handler thread: %s", exc)
 
     def _drain_conversation(self, conversation_key: str) -> None:
         """Drain one conversation queue in FIFO order."""
@@ -413,7 +451,7 @@ class FeishuStreamHandler:
                     user_id=bot_message.user_id if response.at_user else None,
                 )
         except Exception as e:
-            self._logger.error(f"[Feishu Stream] 异步处理消息失败: {e}")
+            self._logger.error(f"[Feishu Stream] Async message processing failed: {e}")
             self._logger.exception(e)
 
     @staticmethod
@@ -463,7 +501,7 @@ class FeishuStreamHandler:
             self._enqueue_message(bot_message)
 
         except Exception as e:
-            self._logger.error(f"[Feishu Stream] 处理消息失败: {e}")
+            self._logger.error(f"[Feishu Stream] Failed to process message: {e}")
             self._logger.exception(e)
 
     def _parse_event_message(self, event: 'P2ImMessageReceiveV1') -> Optional[BotMessage]:
@@ -487,7 +525,7 @@ class FeishuStreamHandler:
             # 只处理文本消息
             message_type = message_data.message_type or ""
             if message_type != "text":
-                self._logger.debug(f"[Feishu Stream] 忽略非文本消息: {message_type}")
+                self._logger.debug(f"[Feishu Stream] Ignoring non-text message: {message_type}")
                 return None
 
             # 解析消息内容
@@ -559,7 +597,7 @@ class FeishuStreamHandler:
             )
 
         except Exception as e:
-            self._logger.error(f"[Feishu Stream] 解析消息失败: {e}")
+            self._logger.error(f"[Feishu Stream] Failed to parse message: {e}")
             return None
 
     def _extract_command(self, text: str, mentions: list) -> str:
@@ -613,12 +651,14 @@ class FeishuStreamClient:
     def __init__(
             self,
             app_id: Optional[str] = None,
-            app_secret: Optional[str] = None
+            app_secret: Optional[str] = None,
+            domain: Optional[str] = None
     ):
         """
         Args:
             app_id: 应用 ID（不传则从配置读取）
             app_secret: 应用密钥（不传则从配置读取）
+            domain: 飞书 API 区域（feishu/lark）或 SDK API 域名
         """
         if not FEISHU_SDK_AVAILABLE:
             raise ImportError(
@@ -631,6 +671,12 @@ class FeishuStreamClient:
 
         self._app_id = app_id or getattr(config, 'feishu_app_id', None)
         self._app_secret = app_secret or getattr(config, 'feishu_app_secret', None)
+        configured_domain = (
+            domain
+            if domain is not None
+            else getattr(config, 'feishu_domain', 'feishu')
+        )
+        self._domain = _resolve_feishu_domain(configured_domain)
 
         if not self._app_id or not self._app_secret:
             raise ValueError(
@@ -659,7 +705,11 @@ class FeishuStreamClient:
     def _create_event_handler(self) -> 'lark.EventDispatcherHandler':
         """创建事件分发处理器"""
         # 创建回复客户端
-        self._reply_client = FeishuReplyClient(self._app_id, self._app_secret)
+        self._reply_client = FeishuReplyClient(
+            self._app_id,
+            self._app_secret,
+            domain=self._domain,
+        )
 
         # 创建消息处理器
         handler = FeishuStreamHandler(
@@ -693,7 +743,7 @@ class FeishuStreamClient:
 
         此方法会阻塞当前线程，直到客户端停止。
         """
-        logger.info("[Feishu Stream] 正在启动...")
+        logger.info("[Feishu Stream] Starting...")
 
         # 创建事件处理器
         event_handler = self._create_event_handler()
@@ -703,12 +753,13 @@ class FeishuStreamClient:
             app_id=self._app_id,
             app_secret=self._app_secret,
             event_handler=event_handler,
+            domain=self._domain,
             log_level=lark.LogLevel.WARNING,
             auto_reconnect=True
         )
 
         self._running = True
-        logger.info("[Feishu Stream] 客户端已启动，等待消息...")
+        logger.info("[Feishu Stream] Client started, waiting for messages...")
 
         # 启动（阻塞）
         self._ws_client.start()
@@ -720,7 +771,7 @@ class FeishuStreamClient:
         适用于与其他服务（如 WebUI）同时运行的场景。
         """
         if self._background_thread and self._background_thread.is_alive():
-            logger.warning("[Feishu Stream] 客户端已在运行")
+            logger.warning("[Feishu Stream] Client is already running")
             return
 
         self._running = True
@@ -730,7 +781,7 @@ class FeishuStreamClient:
             name="FeishuStreamClient"
         )
         self._background_thread.start()
-        logger.info("[Feishu Stream] 后台客户端已启动")
+        logger.info("[Feishu Stream] Background client started")
 
         # Start watchdog
         self._stop_event.clear()
@@ -750,9 +801,9 @@ class FeishuStreamClient:
             try:
                 self.start()
             except Exception as e:
-                logger.error(f"[Feishu Stream] 运行异常: {e}")
+                logger.error(f"[Feishu Stream] Runtime exception: {e}")
                 if self._running:
-                    logger.info("[Feishu Stream] 5 秒后重连...")
+                    logger.info("[Feishu Stream] Reconnecting in 5 seconds...")
                     time.sleep(5)
 
     def stop(self) -> None:
@@ -761,7 +812,7 @@ class FeishuStreamClient:
         self._stop_event.set()
         if self._message_handler is not None:
             self._message_handler.shutdown(wait=False)
-        logger.info("[Feishu Stream] 客户端已停止")
+        logger.info("[Feishu Stream] Client stopped")
 
     @property
     def is_running(self) -> bool:
@@ -855,7 +906,7 @@ def get_feishu_stream_client() -> Optional[FeishuStreamClient]:
         try:
             _stream_client = FeishuStreamClient()
         except (ImportError, ValueError) as e:
-            logger.warning(f"[Feishu Stream] 无法创建客户端: {e}")
+            logger.warning(f"[Feishu Stream] Failed to create client: {e}")
             return None
 
     return _stream_client

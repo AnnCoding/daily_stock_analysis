@@ -1,72 +1,107 @@
-const {
-  app,
-  BrowserWindow,
-  dialog,
-  ipcMain,
-  shell,
-  nativeTheme,
-} = require("electron");
-const path = require("path");
-const fs = require("fs");
-const { spawn } = require("child_process");
-const net = require("net");
-const http = require("http");
-const https = require("https");
-const { TextDecoder } = require("util");
+const { app, BrowserWindow, clipboard, dialog, ipcMain, shell, nativeTheme } = require('electron');
+const path = require('path');
+const fs = require('fs');
+const os = require('os');
+const { spawn } = require('child_process');
+const net = require('net');
+const http = require('http');
+const https = require('https');
+const { TextDecoder } = require('util');
 
 let mainWindow = null;
 let backendProcess = null;
 let logFilePath = null;
 let backendStartError = null;
 let desktopUpdateState = null;
-let lastNotifiedUpdateVersion = "";
-let lastPromptedInstallVersion = "";
+let desktopStartupState = null;
+let startupLaunchInFlight = false;
+let lastStartupRestoreFailed = false;
+const MAX_RECENT_STARTUP_LOGS = 40;
+let recentStartupLogs = [];
+let lastNotifiedUpdateVersion = '';
+let lastPromptedInstallVersion = '';
 let electronAutoUpdater = undefined;
 let electronAutoUpdaterConfigured = false;
 let electronUpdateCheckInFlight = false;
+let desktopUpdateCheckInFlight = false;
+let desktopBackendOrigin = '';
+
+const STARTUP_STAGE = {
+  INITIALIZING: 'initializing',
+  STARTING_BACKEND: 'starting_backend',
+  WAITING_HEALTH: 'waiting_health',
+  LOADING_UI: 'loading_ui',
+  READY: 'ready',
+  ERROR: 'error',
+};
 
 function resolveWindowBackgroundColor() {
-  return nativeTheme.shouldUseDarkColors ? "#08080c" : "#f4f7fb";
+  return nativeTheme.shouldUseDarkColors ? '#08080c' : '#f4f7fb';
 }
 
-const isWindows = process.platform === "win32";
-const appRootDev = path.resolve(__dirname, "..", "..");
-const GITHUB_OWNER = "ZhuLinsen";
-const GITHUB_REPO = "daily_stock_analysis";
+const isWindows = process.platform === 'win32';
+const isMac = process.platform === 'darwin';
+const appRootDev = path.resolve(__dirname, '..', '..');
+const GITHUB_OWNER = 'ZhuLinsen';
+const GITHUB_REPO = 'daily_stock_analysis';
 const RELEASES_PAGE_URL = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases`;
 const LATEST_RELEASE_API_URL = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest`;
 const DEFAULT_REQUEST_TIMEOUT_MS = 5000;
-const DESKTOP_UPDATE_BACKUP_DIR = ".dsa-desktop-update-backup";
-const DESKTOP_UPDATE_BACKUP_MANIFEST_FILE = "runtime-state.json";
+const DESKTOP_UPDATE_BACKUP_DIR = '.dsa-desktop-update-backup';
+const DESKTOP_UPDATE_BACKUP_MANIFEST_FILE = 'runtime-state.json';
+const DESKTOP_BACKEND_DEFAULT_HOST = '127.0.0.1';
+const DESKTOP_SHARE_IMAGE_WIDTH = 1080;
+const DESKTOP_SHARE_IMAGE_INITIAL_HEIGHT = 720;
+const DESKTOP_SHARE_IMAGE_MAX_HEIGHT = 20000;
+const PUBLIC_BIND_HOSTS = Object.freeze(new Set(['0.0.0.0', '::', '[::]', '*']));
+const MAC_DESKTOP_CLI_PATH_ENTRIES = Object.freeze([
+  '/opt/homebrew/bin',
+  '/usr/local/bin',
+  '/opt/homebrew/sbin',
+  '/usr/local/sbin',
+]);
+const MAC_DESKTOP_SYSTEM_PATH_ENTRIES = Object.freeze([
+  '/usr/bin',
+  '/bin',
+  '/usr/sbin',
+  '/sbin',
+]);
+const DESKTOP_BACKEND_PATH_DELIMITER = isWindows ? ';' : ':';
 const DESKTOP_UPDATE_RUNTIME_RELATIVE_FILES = Object.freeze([
-  ".env",
-  path.join("data", "stock_analysis.db"),
-  path.join("data", "stock_analysis.db-wal"),
-  path.join("data", "stock_analysis.db-shm"),
-  path.join("logs", "desktop.log"),
+  '.env',
+  path.join('data', 'stock_analysis.db'),
+  path.join('data', 'stock_analysis.db-wal'),
+  path.join('data', 'stock_analysis.db-shm'),
+  path.join('data', 'screening', 'hotspots.json'),
+  path.join('data', 'screening', 'hotspot.history.jsonl'),
+  path.join('data', 'screening', 'hotspot_details'),
+  path.join('data', 'screening', 'snapshot.last_good.json'),
+  path.join('data', 'screening', 'daily_history'),
+  path.join('data', 'screening', 'industry_provider_cache'),
+  path.join('logs', 'desktop.log'),
 ]);
 
 const UPDATE_STATUS = Object.freeze({
-  IDLE: "idle",
-  CHECKING: "checking",
-  UP_TO_DATE: "up-to-date",
-  UPDATE_AVAILABLE: "update-available",
-  DOWNLOADING: "downloading",
-  UPDATE_DOWNLOADED: "update-downloaded",
-  INSTALLING: "installing",
-  ERROR: "error",
+  IDLE: 'idle',
+  CHECKING: 'checking',
+  UP_TO_DATE: 'up-to-date',
+  UPDATE_AVAILABLE: 'update-available',
+  DOWNLOADING: 'downloading',
+  UPDATE_DOWNLOADED: 'update-downloaded',
+  INSTALLING: 'installing',
+  ERROR: 'error',
 });
 
 const UPDATE_MODE = Object.freeze({
-  AUTO: "auto",
-  MANUAL: "manual",
+  AUTO: 'auto',
+  MANUAL: 'manual',
 });
 
 function normalizeVersionString(version) {
-  return String(version || "")
+  return String(version || '')
     .trim()
-    .replace(/^v/i, "")
-    .replace(/\+.*$/, "");
+    .replace(/^v/i, '')
+    .replace(/\+.*$/, '');
 }
 
 function parseSemver(version) {
@@ -80,7 +115,7 @@ function parseSemver(version) {
     major: Number.parseInt(match[1], 10),
     minor: Number.parseInt(match[2], 10),
     patch: Number.parseInt(match[3], 10),
-    prerelease: match[4] ? match[4].split(".") : [],
+    prerelease: match[4] ? match[4].split('.') : [],
   };
 }
 
@@ -114,7 +149,7 @@ function compareVersions(leftVersion, rightVersion) {
     return null;
   }
 
-  for (const key of ["major", "minor", "patch"]) {
+  for (const key of ['major', 'minor', 'patch']) {
     if (left[key] !== right[key]) {
       return left[key] > right[key] ? 1 : -1;
     }
@@ -151,10 +186,10 @@ function compareVersions(leftVersion, rightVersion) {
 }
 
 function normalizeFiniteNumber(value, fallback = null) {
-  if (value === null || value === undefined || value === "") {
+  if (value === null || value === undefined || value === '') {
     return fallback;
   }
-  const numberValue = typeof value === "number" ? value : Number(value);
+  const numberValue = typeof value === 'number' ? value : Number(value);
   return Number.isFinite(numberValue) ? numberValue : fallback;
 }
 
@@ -169,21 +204,18 @@ function normalizeDownloadPercent(value) {
 function buildUpdateState(state = {}) {
   return {
     status: state.status || UPDATE_STATUS.IDLE,
-    updateMode:
-      state.updateMode === UPDATE_MODE.AUTO
-        ? UPDATE_MODE.AUTO
-        : UPDATE_MODE.MANUAL,
+    updateMode: state.updateMode === UPDATE_MODE.AUTO ? UPDATE_MODE.AUTO : UPDATE_MODE.MANUAL,
     currentVersion: normalizeVersionString(state.currentVersion),
     latestVersion: normalizeVersionString(state.latestVersion),
     releaseUrl:
-      typeof state.releaseUrl === "string" && state.releaseUrl.trim()
+      typeof state.releaseUrl === 'string' && state.releaseUrl.trim()
         ? state.releaseUrl.trim()
         : RELEASES_PAGE_URL,
-    checkedAt: typeof state.checkedAt === "string" ? state.checkedAt : "",
-    publishedAt: typeof state.publishedAt === "string" ? state.publishedAt : "",
-    message: typeof state.message === "string" ? state.message : "",
-    releaseName: typeof state.releaseName === "string" ? state.releaseName : "",
-    tagName: typeof state.tagName === "string" ? state.tagName : "",
+    checkedAt: typeof state.checkedAt === 'string' ? state.checkedAt : '',
+    publishedAt: typeof state.publishedAt === 'string' ? state.publishedAt : '',
+    message: typeof state.message === 'string' ? state.message : '',
+    releaseName: typeof state.releaseName === 'string' ? state.releaseName : '',
+    tagName: typeof state.tagName === 'string' ? state.tagName : '',
     downloadPercent: normalizeDownloadPercent(state.downloadPercent),
     downloadedBytes: normalizeFiniteNumber(state.downloadedBytes),
     totalBytes: normalizeFiniteNumber(state.totalBytes),
@@ -191,12 +223,11 @@ function buildUpdateState(state = {}) {
 }
 
 function extractReleaseMetadata(release) {
-  if (!release || typeof release !== "object") {
+  if (!release || typeof release !== 'object') {
     return null;
   }
 
-  const tagName =
-    typeof release.tag_name === "string" ? release.tag_name.trim() : "";
+  const tagName = typeof release.tag_name === 'string' ? release.tag_name.trim() : '';
   const version = normalizeVersionString(tagName);
   if (!parseSemver(version)) {
     return null;
@@ -205,28 +236,23 @@ function extractReleaseMetadata(release) {
   return {
     tagName,
     version,
-    releaseName: typeof release.name === "string" ? release.name.trim() : "",
+    releaseName: typeof release.name === 'string' ? release.name.trim() : '',
     releaseUrl:
-      typeof release.html_url === "string" && release.html_url.trim()
+      typeof release.html_url === 'string' && release.html_url.trim()
         ? release.html_url.trim()
         : RELEASES_PAGE_URL,
-    publishedAt:
-      typeof release.published_at === "string" ? release.published_at : "",
+    publishedAt: typeof release.published_at === 'string' ? release.published_at : '',
   };
 }
 
-function evaluateReleaseUpdate({
-  currentVersion,
-  release,
-  checkedAt = new Date().toISOString(),
-}) {
+function evaluateReleaseUpdate({ currentVersion, release, checkedAt = new Date().toISOString() }) {
   const normalizedCurrentVersion = normalizeVersionString(currentVersion);
   if (!parseSemver(normalizedCurrentVersion)) {
     return buildUpdateState({
       status: UPDATE_STATUS.ERROR,
       currentVersion: normalizedCurrentVersion,
       checkedAt,
-      message: "当前桌面端版本不是有效的语义化版本，无法检查更新。",
+      message: '当前桌面端版本不是有效的语义化版本，无法检查更新。',
     });
   }
 
@@ -236,14 +262,11 @@ function evaluateReleaseUpdate({
       status: UPDATE_STATUS.ERROR,
       currentVersion: normalizedCurrentVersion,
       checkedAt,
-      message: "GitHub Release 未返回可识别的语义化版本标签。",
+      message: 'GitHub Release 未返回可识别的语义化版本标签。',
     });
   }
 
-  const compared = compareVersions(
-    normalizedCurrentVersion,
-    releaseMetadata.version,
-  );
+  const compared = compareVersions(normalizedCurrentVersion, releaseMetadata.version);
   if (compared === null) {
     return buildUpdateState({
       status: UPDATE_STATUS.ERROR,
@@ -253,7 +276,7 @@ function evaluateReleaseUpdate({
       checkedAt,
       releaseName: releaseMetadata.releaseName,
       tagName: releaseMetadata.tagName,
-      message: "版本比较失败，无法判断是否存在可用更新。",
+      message: '版本比较失败，无法判断是否存在可用更新。',
     });
   }
 
@@ -280,7 +303,7 @@ function evaluateReleaseUpdate({
     publishedAt: releaseMetadata.publishedAt,
     releaseName: releaseMetadata.releaseName,
     tagName: releaseMetadata.tagName,
-    message: "当前桌面端已是最新版本。",
+    message: '当前桌面端已是最新版本。',
   });
 }
 
@@ -297,11 +320,11 @@ function fetchLatestReleaseJson({
       if (!response) {
         return;
       }
-      response.removeAllListeners("data");
-      response.removeAllListeners("end");
-      response.removeAllListeners("error");
-      response.removeAllListeners("aborted");
-      response.removeAllListeners("close");
+      response.removeAllListeners('data');
+      response.removeAllListeners('end');
+      response.removeAllListeners('error');
+      response.removeAllListeners('aborted');
+      response.removeAllListeners('close');
     };
 
     const finishWithError = (error) => {
@@ -328,65 +351,55 @@ function fetchLatestReleaseJson({
     const req = request(
       requestUrl,
       {
-        method: "GET",
+        method: 'GET',
         headers: {
-          Accept: "application/vnd.github+json",
-          "User-Agent": "daily-stock-analysis-desktop",
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'daily-stock-analysis-desktop',
         },
       },
       (incomingResponse) => {
         response = incomingResponse;
         const chunks = [];
 
-        response.on("data", (chunk) => {
-          chunks.push(
-            Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)),
-          );
+        response.on('data', (chunk) => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
         });
 
-        response.on("end", () => {
+        response.on('end', () => {
           if (settled) {
             return;
           }
-          const body = Buffer.concat(chunks).toString("utf-8");
+          const body = Buffer.concat(chunks).toString('utf-8');
           if (response.statusCode !== 200) {
-            finishWithError(
-              new Error(
-                `GitHub API responded with status ${response.statusCode || "unknown"}`,
-              ),
-            );
+            finishWithError(new Error(`GitHub API responded with status ${response.statusCode || 'unknown'}`));
             return;
           }
 
           try {
             finishWithResult(JSON.parse(body));
           } catch (_error) {
-            finishWithError(
-              new Error("Failed to parse GitHub release response."),
-            );
+            finishWithError(new Error('Failed to parse GitHub release response.'));
           }
         });
 
-        response.on("error", (error) => {
+        response.on('error', (error) => {
           finishWithError(error);
         });
-        response.on("aborted", () => {
-          finishWithError(new Error("GitHub API response was aborted."));
+        response.on('aborted', () => {
+          finishWithError(new Error('GitHub API response was aborted.'));
         });
-        response.on("close", () => {
+        response.on('close', () => {
           if (!response.complete) {
-            finishWithError(
-              new Error("GitHub API response closed before completion."),
-            );
+            finishWithError(new Error('GitHub API response closed before completion.'));
           }
         });
-      },
+      }
     );
 
     req.setTimeout(timeoutMs, () => {
       req.destroy(new Error(`GitHub API timeout after ${timeoutMs}ms`));
     });
-    req.on("error", finishWithError);
+    req.on('error', finishWithError);
     req.end();
   });
 }
@@ -401,31 +414,32 @@ async function checkForDesktopUpdates({
 }
 
 desktopUpdateState = buildUpdateState();
+let desktopUpdateChecker = checkForDesktopUpdates;
 
 function resolveEnvExamplePath() {
   if (app.isPackaged) {
-    return path.join(process.resourcesPath, ".env.example");
+    return path.join(process.resourcesPath, '.env.example');
   }
-  return path.join(appRootDev, ".env.example");
+  return path.join(appRootDev, '.env.example');
+}
+
+function resolvePackagedExeDir() {
+  return path.dirname(app.getPath('exe'));
 }
 
 function resolveAppDir() {
-  if (app.isPackaged) {
-    // exe 所在目录
-    return path.dirname(app.getPath("exe"));
+  if (app.isPackaged && !isMac) {
+    return resolvePackagedExeDir();
   }
-  return app.getPath("userData");
+  return app.getPath('userData');
 }
 
 function resolveUpdateBackupRoot() {
-  return path.join(app.getPath("userData"), DESKTOP_UPDATE_BACKUP_DIR);
+  return path.join(app.getPath('userData'), DESKTOP_UPDATE_BACKUP_DIR);
 }
 
 function resolveUpdateBackupManifestPath() {
-  return path.join(
-    resolveUpdateBackupRoot(),
-    DESKTOP_UPDATE_BACKUP_MANIFEST_FILE,
-  );
+  return path.join(resolveUpdateBackupRoot(), DESKTOP_UPDATE_BACKUP_MANIFEST_FILE);
 }
 
 function resolveRuntimeFileEntries(baseDir = resolveAppDir()) {
@@ -443,9 +457,9 @@ function readUpdateBackupManifest() {
   }
 
   try {
-    const manifestText = fs.readFileSync(manifestPath, "utf-8");
+    const manifestText = fs.readFileSync(manifestPath, 'utf-8');
     const manifest = JSON.parse(manifestText);
-    if (!manifest || typeof manifest !== "object") {
+    if (!manifest || typeof manifest !== 'object') {
       return null;
     }
     return manifest;
@@ -456,26 +470,41 @@ function readUpdateBackupManifest() {
 
 function writeUpdateBackupManifest(manifest) {
   ensureDirectory(resolveUpdateBackupRoot());
-  fs.writeFileSync(
-    resolveUpdateBackupManifestPath(),
-    JSON.stringify(manifest, null, 2),
-    "utf-8",
-  );
+  fs.writeFileSync(resolveUpdateBackupManifestPath(), JSON.stringify(manifest, null, 2), 'utf-8');
 }
 
 function cleanupUpdateBackupRoot() {
   try {
     fs.rmSync(resolveUpdateBackupRoot(), { recursive: true, force: true });
-  } catch (_error) {}
+  } catch (_error) {
+  }
 }
 
 function normalizeBackupFileList(manifest) {
   if (manifest && Array.isArray(manifest.files) && manifest.files.length) {
-    return manifest.files
-      .filter((item) => typeof item === "string" && item.trim())
-      .map((item) => item.trim());
+    return manifest.files.filter((item) => typeof item === 'string' && item.trim()).map((item) => item.trim());
   }
   return DESKTOP_UPDATE_RUNTIME_RELATIVE_FILES.slice();
+}
+
+function copyRuntimeStatePathSync(source, target) {
+  const stats = fs.statSync(source);
+  if (stats.isDirectory()) {
+    fs.rmSync(target, { recursive: true, force: true });
+    fs.mkdirSync(target, { recursive: true });
+    fs.readdirSync(source, { withFileTypes: true }).forEach((entry) => {
+      copyRuntimeStatePathSync(path.join(source, entry.name), path.join(target, entry.name));
+    });
+    return;
+  }
+
+  if (!stats.isFile()) {
+    throw new Error(`unsupported runtime state path type: ${source}`);
+  }
+
+  ensureDirectory(path.dirname(target));
+  fs.rmSync(target, { recursive: true, force: true });
+  fs.copyFileSync(source, target);
 }
 
 function backupPackagedRuntimeState() {
@@ -493,8 +522,7 @@ function backupPackagedRuntimeState() {
     if (!fs.existsSync(absolutePath)) {
       return;
     }
-    ensureDirectory(path.dirname(backupPath));
-    fs.copyFileSync(absolutePath, backupPath);
+    copyRuntimeStatePathSync(absolutePath, backupPath);
     backedUpFiles.push(relativePath);
   });
 
@@ -530,23 +558,19 @@ function restorePackagedRuntimeStateFromBackup() {
   result.backupRoot = backupRoot;
   const backupAppVersion = normalizeVersionString(manifest.appVersion);
   const currentAppVersion = normalizeVersionString(resolveDesktopVersion());
-  const versionComparison =
-    backupAppVersion && currentAppVersion
-      ? compareVersions(backupAppVersion, currentAppVersion)
-      : null;
+  const versionComparison = backupAppVersion && currentAppVersion
+    ? compareVersions(backupAppVersion, currentAppVersion)
+    : null;
   const isSameAppVersion = Boolean(
     backupAppVersion &&
     currentAppVersion &&
-    (versionComparison === 0 ||
-      (versionComparison === null && backupAppVersion === currentAppVersion)),
+    (versionComparison === 0 || (versionComparison === null && backupAppVersion === currentAppVersion))
   );
   if (isSameAppVersion) {
     const reason = `stale backup target ${backupAppVersion} was discarded because current version did not change`;
     result.skipped.push(reason);
     cleanupUpdateBackupRoot();
-    logLine(
-      `[update] discarded runtime restore backup because app version did not change after update attempt: ${currentAppVersion}`,
-    );
+    logLine(`[update] discarded runtime restore backup because app version did not change after update attempt: ${currentAppVersion}`);
     return result;
   }
 
@@ -558,18 +582,13 @@ function restorePackagedRuntimeStateFromBackup() {
   try {
     relativeFiles.forEach((relativePath) => {
       try {
-        const entry = runtimeEntries.find(
-          (candidate) => candidate.relativePath === relativePath,
-        );
+        const entry = runtimeEntries.find((candidate) => candidate.relativePath === relativePath);
         const source = path.join(backupRoot, relativePath);
-        const target = entry
-          ? entry.absolutePath
-          : path.join(appDir, relativePath);
+        const target = entry ? entry.absolutePath : path.join(appDir, relativePath);
         if (!fs.existsSync(source)) {
           return;
         }
-        ensureDirectory(path.dirname(target));
-        fs.copyFileSync(source, target);
+        copyRuntimeStatePathSync(source, target);
         result.restored.push(relativePath);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -588,26 +607,66 @@ function restorePackagedRuntimeStateFromBackup() {
           lastRestoreFailedAt: new Date().toISOString(),
         });
       } catch (error) {
-        logLine(
-          `[update] failed to rewrite pending restore manifest: ${error instanceof Error ? error.message : String(error)}`,
-        );
+        logLine(`[update] failed to rewrite pending restore manifest: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
   }
 
   if (result.restored.length) {
-    console.log(
-      `[update] restored runtime files from backup: ${result.restored.join(", ")}`,
-    );
+    console.log(`[update] restored runtime files from backup: ${result.restored.join(', ')}`);
   }
   if (result.failed.length) {
-    logLine(
-      `[update] skipped runtime restore files after copy failure: ${result.failed.join(", ")}`,
-    );
+    logLine(`[update] skipped runtime restore files after copy failure: ${result.failed.join(', ')}`);
   }
   if (result.skipped.length) {
-    logLine(`[update] skipped runtime restore: ${result.skipped.join(", ")}`);
+    logLine(`[update] skipped runtime restore: ${result.skipped.join(', ')}`);
   }
+
+  return result;
+}
+
+function migrateMacPackagedRuntimeState() {
+  const result = {
+    sourceDir: null,
+    targetDir: null,
+    migrated: [],
+    skipped: [],
+    failed: [],
+  };
+
+  if (!app.isPackaged || !isMac) {
+    return result;
+  }
+
+  const sourceDir = resolvePackagedExeDir();
+  const targetDir = resolveAppDir();
+  result.sourceDir = sourceDir;
+  result.targetDir = targetDir;
+
+  if (sourceDir === targetDir || !fs.existsSync(sourceDir)) {
+    return result;
+  }
+
+  DESKTOP_UPDATE_RUNTIME_RELATIVE_FILES.forEach((relativePath) => {
+    const source = path.join(sourceDir, relativePath);
+    const target = path.join(targetDir, relativePath);
+
+    if (!fs.existsSync(source)) {
+      return;
+    }
+    if (fs.existsSync(target)) {
+      result.skipped.push(relativePath);
+      return;
+    }
+
+    try {
+      copyRuntimeStatePathSync(source, target);
+      result.migrated.push(relativePath);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      result.failed.push(`${relativePath} (${message})`);
+    }
+  });
 
   return result;
 }
@@ -618,9 +677,9 @@ function resolveBackendPath() {
   }
 
   if (app.isPackaged) {
-    const backendDir = path.join(process.resourcesPath, "backend");
-    const exeName = isWindows ? "stock_analysis.exe" : "stock_analysis";
-    const oneDirPath = path.join(backendDir, "stock_analysis", exeName);
+    const backendDir = path.join(process.resourcesPath, 'backend');
+    const exeName = isWindows ? 'stock_analysis.exe' : 'stock_analysis';
+    const oneDirPath = path.join(backendDir, 'stock_analysis', exeName);
     if (fs.existsSync(oneDirPath)) {
       return oneDirPath;
     }
@@ -628,6 +687,236 @@ function resolveBackendPath() {
   }
 
   return null;
+}
+
+function extendMacDesktopBackendPath(rawPath) {
+  if (!isMac) {
+    return rawPath;
+  }
+
+  const seen = new Set();
+  const entries = String(rawPath || '')
+    .split(DESKTOP_BACKEND_PATH_DELIMITER)
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .filter((entry) => {
+      if (seen.has(entry)) {
+        return false;
+      }
+      seen.add(entry);
+      return true;
+    });
+
+  [...MAC_DESKTOP_CLI_PATH_ENTRIES, ...MAC_DESKTOP_SYSTEM_PATH_ENTRIES].forEach((entry) => {
+    if (!seen.has(entry)) {
+      entries.push(entry);
+      seen.add(entry);
+    }
+  });
+
+  return entries.join(DESKTOP_BACKEND_PATH_DELIMITER);
+}
+
+function normalizeBackendHost(value, fallback = '') {
+  const normalized = String(value || '').trim();
+  return normalized || fallback;
+}
+
+function normalizeBackendBindHost(value, fallback = DESKTOP_BACKEND_DEFAULT_HOST) {
+  const host = normalizeBackendHost(value, fallback);
+  const lowerHost = host.toLowerCase();
+  if (lowerHost === '*') {
+    return '0.0.0.0';
+  }
+  if (lowerHost === '[::]') {
+    return '::';
+  }
+  return host;
+}
+
+function hasOwnValue(object, key) {
+  return Object.prototype.hasOwnProperty.call(object || {}, key);
+}
+
+function parseQuotedEnvValue(value, quote) {
+  let result = '';
+  for (let index = 1; index < value.length; index += 1) {
+    const char = value[index];
+    if (char === quote) {
+      if (quote === '"') {
+        return result.replace(/\\([nrt"\\$])/g, (_match, escaped) => {
+          if (escaped === 'n') {
+            return '\n';
+          }
+          if (escaped === 'r') {
+            return '\r';
+          }
+          if (escaped === 't') {
+            return '\t';
+          }
+          return escaped;
+        });
+      }
+      return result.replace(/\\'/g, "'").replace(/\\\\/g, '\\');
+    }
+    result += char;
+  }
+
+  return value.trim();
+}
+
+function parseEnvScalarValue(rawValue) {
+  const value = String(rawValue || '').trimStart();
+  if (!value) {
+    return '';
+  }
+
+  const quote = value[0];
+  if (quote === '"' || quote === "'") {
+    return parseQuotedEnvValue(value, quote);
+  }
+
+  for (let index = 0; index < value.length; index += 1) {
+    if (value[index] === '#' && (index === 0 || /\s/.test(value[index - 1]))) {
+      return value.slice(0, index).trim();
+    }
+  }
+
+  return value.trim();
+}
+
+function expandEnvReferences(value, values = {}, sourceEnv = process.env) {
+  return String(value || '').replace(
+    /\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}/g,
+    (_match, name, defaultValue) => {
+      if (hasOwnValue(sourceEnv, name)) {
+        return String(sourceEnv[name]);
+      }
+      if (hasOwnValue(values, name)) {
+        return String(values[name]);
+      }
+      return defaultValue === undefined ? '' : defaultValue;
+    }
+  );
+}
+
+function readEnvFileValues(envFile, sourceEnv = process.env) {
+  if (!envFile || !fs.existsSync(envFile)) {
+    return {};
+  }
+
+  let content = '';
+  try {
+    content = fs.readFileSync(envFile, 'utf-8');
+  } catch (_error) {
+    return {};
+  }
+
+  const values = {};
+  for (const line of content.split(/\r?\n/)) {
+    const match = line.match(/^\uFEFF?\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);
+    if (!match) {
+      continue;
+    }
+    values[match[1]] = expandEnvReferences(
+      parseEnvScalarValue(match[2]),
+      values,
+      sourceEnv
+    );
+  }
+
+  return values;
+}
+
+function readEnvFileValue(envFile, key, sourceEnv = process.env) {
+  const values = readEnvFileValues(envFile, sourceEnv);
+  return hasOwnValue(values, key) ? values[key] : null;
+}
+
+function resolveBackendBindHost({
+  envFile,
+  sourceEnv = process.env,
+  fallback = DESKTOP_BACKEND_DEFAULT_HOST,
+} = {}) {
+  const sourceHost = normalizeBackendHost(sourceEnv.WEBUI_HOST);
+  if (sourceHost) {
+    return normalizeBackendBindHost(sourceHost, fallback);
+  }
+
+  const envFileHost = normalizeBackendHost(readEnvFileValue(envFile, 'WEBUI_HOST', sourceEnv));
+  return normalizeBackendBindHost(envFileHost || fallback, fallback);
+}
+
+function resolveDesktopConnectHost(bindHost) {
+  const host = normalizeBackendBindHost(bindHost, DESKTOP_BACKEND_DEFAULT_HOST);
+  if (PUBLIC_BIND_HOSTS.has(host.toLowerCase())) {
+    return DESKTOP_BACKEND_DEFAULT_HOST;
+  }
+  return host;
+}
+
+function formatUrlHost(host) {
+  const normalized = normalizeBackendHost(host, DESKTOP_BACKEND_DEFAULT_HOST);
+  if (normalized.startsWith('[') && normalized.endsWith(']')) {
+    return normalized;
+  }
+  return normalized.includes(':') ? `[${normalized}]` : normalized;
+}
+
+function buildBackendUrl(host, port, pathname = '/') {
+  const url = new URL(`http://${formatUrlHost(host)}:${port}/`);
+  url.pathname = pathname;
+  return url.toString();
+}
+
+function buildBackendArgs({ host, port }) {
+  return [
+    '--serve-only',
+    '--host',
+    normalizeBackendBindHost(host, DESKTOP_BACKEND_DEFAULT_HOST),
+    '--port',
+    String(port),
+  ];
+}
+
+function buildBackendEnvironment({
+  envFile,
+  dbPath,
+  logDir,
+  port = null,
+  host = null,
+  sourceEnv = process.env,
+}) {
+  const selectedPort = Number(port);
+  const selectedHost = normalizeBackendBindHost(
+    normalizeBackendHost(host) || resolveBackendBindHost({ envFile, sourceEnv }),
+    DESKTOP_BACKEND_DEFAULT_HOST
+  );
+  const env = {
+    ...sourceEnv,
+    DSA_DESKTOP_MODE: 'true',
+    ENV_FILE: envFile,
+    DATABASE_PATH: dbPath,
+    LOG_DIR: logDir,
+    PYTHONUTF8: '1',
+    PYTHONIOENCODING: 'utf-8',
+    WEBUI_HOST: selectedHost,
+    WEBUI_ENABLED: 'false',
+    BOT_ENABLED: 'false',
+    DINGTALK_STREAM_ENABLED: 'false',
+    FEISHU_STREAM_ENABLED: 'false',
+  };
+  delete env.GITHUB_ACTIONS;
+
+  if (Number.isInteger(selectedPort) && selectedPort >= 1 && selectedPort <= 65535) {
+    env.WEBUI_PORT = String(selectedPort);
+  }
+
+  if (isMac) {
+    env.PATH = extendMacDesktopBackendPath(sourceEnv.PATH);
+  }
+
+  return env;
 }
 
 function sleep(ms) {
@@ -643,33 +932,36 @@ function ensureDirectory(dirPath) {
 }
 
 function initLogging() {
-  const appDir = app.isPackaged
-    ? path.dirname(app.getPath("exe"))
-    : app.getPath("userData");
-  logFilePath = path.join(appDir, "logs", "desktop.log");
-
+  const appDir = resolveAppDir();
+  logFilePath = path.join(appDir, 'logs', 'desktop.log');
+  
   // 确保日志目录存在
   const logDir = path.dirname(logFilePath);
   ensureDirectory(logDir);
-
-  logLine("Desktop app starting");
+  
+  logLine('Desktop app starting');
 }
 
 function logLine(message) {
   const timestamp = new Date().toISOString();
-  const line = `[${timestamp}] ${message}\n`;
+  const formatted = `[${timestamp}] ${message}`;
+  const line = `${formatted}\n`;
+  recentStartupLogs.push(formatted.slice(0, 1000));
+  if (recentStartupLogs.length > MAX_RECENT_STARTUP_LOGS) {
+    recentStartupLogs = recentStartupLogs.slice(-MAX_RECENT_STARTUP_LOGS);
+  }
   try {
     if (logFilePath) {
-      fs.appendFileSync(logFilePath, line, "utf-8");
+      fs.appendFileSync(logFilePath, line, 'utf-8');
     }
   } catch (error) {
     console.error(error);
   }
-  console.log(line.trim());
+  console.log(formatted);
 }
 
 function decodeBackendOutput(data, decoder) {
-  if (typeof data === "string") {
+  if (typeof data === 'string') {
     return data.trim();
   }
   if (!Buffer.isBuffer(data)) {
@@ -679,12 +971,11 @@ function decodeBackendOutput(data, decoder) {
   let decoded = decoder.decode(data, { stream: true });
 
   // Windows 控制台 / 子进程有时仍会吐出本地代码页字节，优先在明显乱码时回退到 GBK。
-  if (isWindows && decoded.includes("\uFFFD")) {
+  if (isWindows && decoded.includes('\uFFFD')) {
     try {
-      decoded = new TextDecoder("gbk", { fatal: false }).decode(data, {
-        stream: true,
-      });
-    } catch (_error) {}
+      decoded = new TextDecoder('gbk', { fatal: false }).decode(data, { stream: true });
+    } catch (_error) {
+    }
   }
 
   return decoded.trim();
@@ -694,13 +985,13 @@ function formatCommand(command, args = []) {
   return [command, ...args]
     .map((part) => {
       const value = String(part);
-      return value.includes(" ") ? `"${value}"` : value;
+      return value.includes(' ') ? `"${value}"` : value;
     })
-    .join(" ");
+    .join(' ');
 }
 
 function resolvePythonPath() {
-  return process.env.DSA_PYTHON || "python";
+  return process.env.DSA_PYTHON || 'python';
 }
 
 function ensureEnvFile(envPath) {
@@ -714,29 +1005,26 @@ function ensureEnvFile(envPath) {
     return;
   }
 
-  fs.writeFileSync(
-    envPath,
-    "# Configure your API keys and stock list here.\n",
-    "utf-8",
-  );
+  fs.writeFileSync(envPath, '# Configure your API keys and stock list here.\n', 'utf-8');
 }
 
-function findAvailablePort(startPort = 8000, endPort = 8100) {
+function findAvailablePort(startPort = 8000, endPort = 8100, host = DESKTOP_BACKEND_DEFAULT_HOST) {
+  const bindHost = normalizeBackendBindHost(host, DESKTOP_BACKEND_DEFAULT_HOST);
   return new Promise((resolve, reject) => {
     const tryPort = (port) => {
       if (port > endPort) {
-        reject(new Error("No available port"));
+        reject(new Error('No available port'));
         return;
       }
 
       const server = net.createServer();
-      server.once("error", () => {
+      server.once('error', () => {
         tryPort(port + 1);
       });
-      server.once("listening", () => {
+      server.once('listening', () => {
         server.close(() => resolve(port));
       });
-      server.listen(port, "127.0.0.1");
+      server.listen(port, bindHost);
     };
 
     tryPort(startPort);
@@ -749,7 +1037,7 @@ function waitForHealth(
   intervalMs = 250,
   requestTimeoutMs = 1500,
   shouldAbort = null,
-  onProgress = null,
+  onProgress = null
 ) {
   const start = Date.now();
   let attempts = 0;
@@ -760,12 +1048,13 @@ function waitForHealth(
     let activeRequest = null;
 
     const emitProgress = (payload) => {
-      if (typeof onProgress !== "function") {
+      if (typeof onProgress !== 'function') {
         return;
       }
       try {
         onProgress(payload);
-      } catch (_error) {}
+      } catch (_error) {
+      }
     };
 
     const finish = (error, result) => {
@@ -785,7 +1074,7 @@ function waitForHealth(
 
       if (error) {
         emitProgress({
-          type: "final_error",
+          type: 'final_error',
           elapsedMs: Date.now() - start,
           attempts,
           message: error.message,
@@ -811,11 +1100,11 @@ function waitForHealth(
         return;
       }
 
-      if (typeof shouldAbort === "function") {
+      if (typeof shouldAbort === 'function') {
         const abortReason = shouldAbort();
         if (abortReason) {
           emitProgress({
-            type: "aborted",
+            type: 'aborted',
             elapsedMs: Date.now() - start,
             attempts,
             reason: abortReason,
@@ -828,7 +1117,7 @@ function waitForHealth(
       const elapsedMs = Date.now() - start;
       if (elapsedMs > timeoutMs) {
         emitProgress({
-          type: "total_timeout",
+          type: 'total_timeout',
           elapsedMs,
           attempts,
           timeoutMs,
@@ -839,7 +1128,7 @@ function waitForHealth(
 
       attempts += 1;
       emitProgress({
-        type: "probe_start",
+        type: 'probe_start',
         elapsedMs,
         attempts,
       });
@@ -853,7 +1142,7 @@ function waitForHealth(
         if (res.statusCode === 200) {
           const readyElapsedMs = Date.now() - start;
           emitProgress({
-            type: "ready",
+            type: 'ready',
             elapsedMs: readyElapsedMs,
             attempts,
           });
@@ -862,7 +1151,7 @@ function waitForHealth(
         }
 
         emitProgress({
-          type: "probe_status",
+          type: 'probe_status',
           elapsedMs: Date.now() - start,
           attempts,
           statusCode: res.statusCode,
@@ -872,26 +1161,24 @@ function waitForHealth(
 
       activeRequest.setTimeout(requestTimeoutMs, () => {
         emitProgress({
-          type: "probe_timeout",
+          type: 'probe_timeout',
           elapsedMs: Date.now() - start,
           attempts,
           requestTimeoutMs,
         });
-        activeRequest.destroy(
-          new Error(`Health probe request timeout after ${requestTimeoutMs}ms`),
-        );
+        activeRequest.destroy(new Error(`Health probe request timeout after ${requestTimeoutMs}ms`));
       });
 
-      activeRequest.on("error", (error) => {
+      activeRequest.on('error', (error) => {
         if (settled) {
           return;
         }
 
         emitProgress({
-          type: "probe_error",
+          type: 'probe_error',
           elapsedMs: Date.now() - start,
           attempts,
-          errorCode: error.code || "unknown",
+          errorCode: error.code || 'unknown',
           errorMessage: error.message,
         });
         scheduleNext();
@@ -902,55 +1189,46 @@ function waitForHealth(
   });
 }
 
-function startBackend({ port, envFile, dbPath, logDir }) {
+function startBackend({ port, envFile, dbPath, logDir, host = null }) {
   const backendPath = resolveBackendPath();
   backendStartError = null;
   const launchStartedAt = Date.now();
+  const bindHost = normalizeBackendBindHost(
+    normalizeBackendHost(host) || resolveBackendBindHost({ envFile }),
+    DESKTOP_BACKEND_DEFAULT_HOST
+  );
 
-  const env = {
-    ...process.env,
-    DSA_DESKTOP_MODE: "true",
-    ENV_FILE: envFile,
-    DATABASE_PATH: dbPath,
-    LOG_DIR: logDir,
-    PYTHONUTF8: "1",
-    PYTHONIOENCODING: "utf-8",
-    SCHEDULE_ENABLED: "false",
-    WEBUI_ENABLED: "false",
-    BOT_ENABLED: "false",
-    DINGTALK_STREAM_ENABLED: "false",
-    FEISHU_STREAM_ENABLED: "false",
-  };
+  const env = buildBackendEnvironment({ envFile, dbPath, logDir, port, host: bindHost });
 
-  const args = ["--serve-only", "--host", "127.0.0.1", "--port", String(port)];
-  let launchMode = "";
-  let launchCommand = "";
-  let launchCwd = "";
+  const args = buildBackendArgs({ host: bindHost, port });
+  let launchMode = '';
+  let launchCommand = '';
+  let launchCwd = '';
 
   if (backendPath) {
     if (!fs.existsSync(backendPath)) {
       throw new Error(`Backend executable not found: ${backendPath}`);
     }
-    launchMode = "packaged";
+    launchMode = 'packaged';
     launchCommand = formatCommand(backendPath, args);
     launchCwd = path.dirname(backendPath);
     backendProcess = spawn(backendPath, args, {
       env,
       cwd: launchCwd,
-      stdio: "pipe",
+      stdio: 'pipe',
       windowsHide: true,
     });
   } else {
     const pythonPath = resolvePythonPath();
-    const scriptPath = path.join(appRootDev, "main.py");
-    const pythonArgs = ["-X", "utf8", scriptPath, ...args];
-    launchMode = "development";
+    const scriptPath = path.join(appRootDev, 'main.py');
+    const pythonArgs = ['-X', 'utf8', scriptPath, ...args];
+    launchMode = 'development';
     launchCommand = formatCommand(pythonPath, pythonArgs);
     launchCwd = appRootDev;
     backendProcess = spawn(pythonPath, pythonArgs, {
       env,
       cwd: launchCwd,
-      stdio: "pipe",
+      stdio: 'pipe',
       windowsHide: true,
     });
   }
@@ -958,38 +1236,32 @@ function startBackend({ port, envFile, dbPath, logDir }) {
   if (backendProcess) {
     let firstStdoutLogged = false;
     let firstStderrLogged = false;
-    const stdoutDecoder = new TextDecoder("utf-8", { fatal: false });
-    const stderrDecoder = new TextDecoder("utf-8", { fatal: false });
+    const stdoutDecoder = new TextDecoder('utf-8', { fatal: false });
+    const stderrDecoder = new TextDecoder('utf-8', { fatal: false });
 
-    backendProcess.once("spawn", () => {
-      logLine(
-        `[backend] spawned pid=${backendProcess.pid} in ${Date.now() - launchStartedAt}ms`,
-      );
+    backendProcess.once('spawn', () => {
+      logLine(`[backend] spawned pid=${backendProcess.pid} in ${Date.now() - launchStartedAt}ms`);
     });
-    backendProcess.on("error", (error) => {
+    backendProcess.on('error', (error) => {
       backendStartError = error;
       logLine(`[backend] failed to start: ${error.message}`);
     });
-    backendProcess.stdout.on("data", (data) => {
+    backendProcess.stdout.on('data', (data) => {
       if (!firstStdoutLogged) {
         firstStdoutLogged = true;
-        logLine(
-          `[backend] first stdout after ${Date.now() - launchStartedAt}ms`,
-        );
+        logLine(`[backend] first stdout after ${Date.now() - launchStartedAt}ms`);
       }
       logLine(`[backend] ${decodeBackendOutput(data, stdoutDecoder)}`);
     });
-    backendProcess.stderr.on("data", (data) => {
+    backendProcess.stderr.on('data', (data) => {
       if (!firstStderrLogged) {
         firstStderrLogged = true;
-        logLine(
-          `[backend] first stderr after ${Date.now() - launchStartedAt}ms`,
-        );
+        logLine(`[backend] first stderr after ${Date.now() - launchStartedAt}ms`);
       }
       logLine(`[backend] ${decodeBackendOutput(data, stderrDecoder)}`);
     });
-    backendProcess.on("exit", (code, signal) => {
-      logLine(`[backend] exited with code ${code}, signal ${signal || "none"}`);
+    backendProcess.on('exit', (code, signal) => {
+      logLine(`[backend] exited with code ${code}, signal ${signal || 'none'}`);
     });
   }
 
@@ -1002,28 +1274,33 @@ function startBackend({ port, envFile, dbPath, logDir }) {
 
 function waitForBackendExit(processRef, timeoutMs = 5000) {
   if (!processRef || processRef.exitCode !== null || processRef.signalCode) {
-    return Promise.resolve();
+    return Promise.resolve(true);
   }
 
   return new Promise((resolve) => {
     let settled = false;
     let timer = null;
+    let onExit = null;
 
-    const done = () => {
+    const done = (exited) => {
       if (settled) {
         return;
       }
       settled = true;
       clearTimeout(timer);
-      processRef.removeListener("exit", done);
-      resolve();
+      if (onExit) {
+        processRef.removeListener('exit', onExit);
+      }
+      resolve(exited || processRef.exitCode !== null || Boolean(processRef.signalCode));
     };
 
+    onExit = () => done(true);
+
     timer = setTimeout(() => {
-      done();
+      done(false);
     }, timeoutMs);
 
-    processRef.once("exit", done);
+    processRef.once('exit', onExit);
   });
 }
 
@@ -1031,38 +1308,190 @@ function __setBackendProcessForTest(processRef = null) {
   backendProcess = processRef;
 }
 
-function stopBackend() {
-  if (!backendProcess || backendProcess.killed) {
-    return Promise.resolve();
+function clearBackendProcessIfCurrent(processRef) {
+  if (backendProcess === processRef) {
+    backendProcess = null;
+  }
+}
+
+function stopBackend({ timeoutMs = 10000, sigkillAfterMs = 3000 } = {}) {
+  if (!backendProcess) {
+    return Promise.resolve(true);
   }
   const processToStop = backendProcess;
-
-  if (isWindows) {
-    spawn("taskkill", ["/PID", String(processToStop.pid), "/T", "/F"], {
-      windowsHide: true,
-    }).on("error", () => {});
-    return waitForBackendExit(processToStop, 10000);
+  if (processToStop.exitCode !== null || processToStop.signalCode) {
+    clearBackendProcessIfCurrent(processToStop);
+    return Promise.resolve(true);
   }
 
-  processToStop.kill("SIGTERM");
-  setTimeout(() => {
-    if (
-      processToStop.killed ||
-      processToStop.exitCode !== null ||
-      processToStop.signalCode
-    ) {
+  let sigkillTimer = null;
+  const clearSigkillTimer = () => {
+    if (sigkillTimer !== null) {
+      clearTimeout(sigkillTimer);
+      sigkillTimer = null;
+    }
+  };
+
+  const waitAndClear = () => waitForBackendExit(processToStop, timeoutMs)
+    .then((exited) => {
+      clearSigkillTimer();
+      if (!exited) {
+        return false;
+      }
+      clearBackendProcessIfCurrent(processToStop);
+      return true;
+    });
+
+  if (isWindows) {
+    spawn('taskkill', ['/PID', String(processToStop.pid), '/T', '/F'], { windowsHide: true }).on('error', () => {
+    });
+    return waitAndClear();
+  }
+
+  try {
+    processToStop.kill('SIGTERM');
+  } catch (_error) {
+  }
+  // Note: child.kill('SIGTERM') immediately sets child.killed = true in Node.js even while
+  // the child is still running, so only exitCode / signalCode indicates actual termination.
+  sigkillTimer = setTimeout(() => {
+    sigkillTimer = null;
+    if (processToStop.exitCode !== null || processToStop.signalCode) {
       return;
     }
     try {
-      processToStop.kill("SIGKILL");
-    } catch (_error) {}
-  }, 3000);
+      processToStop.kill('SIGKILL');
+    } catch (_error) {
+    }
+  }, sigkillAfterMs);
+  if (sigkillTimer && typeof sigkillTimer.unref === 'function') {
+    sigkillTimer.unref();
+  }
 
-  return waitForBackendExit(processToStop, 10000);
+  return waitAndClear();
 }
 
 function resolveDesktopVersion() {
-  return String(app.getVersion() || "").trim();
+  return String(app.getVersion() || '').trim();
+}
+
+function buildMainPageUrl(port, timestamp = Date.now(), host = DESKTOP_BACKEND_DEFAULT_HOST) {
+  const url = new URL(buildBackendUrl(host, port, '/'));
+  url.searchParams.set('desktop_version', resolveDesktopVersion() || 'unknown');
+  url.searchParams.set('cache_bust', String(timestamp));
+  return url.toString();
+}
+
+function buildDesktopShareImageUrl(pageUrl, recordId, expectedBackendOrigin = '') {
+  if (!Number.isSafeInteger(recordId) || recordId <= 0) {
+    throw new Error('Invalid share image record ID');
+  }
+
+  let page;
+  try {
+    page = new URL(pageUrl);
+  } catch (_error) {
+    throw new Error('Desktop backend URL is unavailable');
+  }
+
+  let expectedOrigin = page.origin;
+  if (expectedBackendOrigin) {
+    try {
+      expectedOrigin = new URL(expectedBackendOrigin).origin;
+    } catch (_error) {
+      throw new Error('Desktop backend origin is invalid');
+    }
+  }
+  if (page.protocol !== 'http:' || !page.port || page.origin !== expectedOrigin) {
+    throw new Error('Desktop share images require the configured backend origin');
+  }
+
+  return new URL(
+    `/api/v1/history/${recordId}/share-image-html`,
+    page.origin
+  ).toString();
+}
+
+async function renderDesktopShareImage(
+  recordId,
+  {
+    sourceWindow = mainWindow,
+    BrowserWindowClass = BrowserWindow,
+    backendOrigin = '',
+  } = {}
+) {
+  if (!sourceWindow || sourceWindow.isDestroyed() || !sourceWindow.webContents) {
+    throw new Error('Desktop window is unavailable');
+  }
+
+  const targetUrl = buildDesktopShareImageUrl(
+    sourceWindow.webContents.getURL(),
+    recordId,
+    backendOrigin
+  );
+  let renderWindow = null;
+  try {
+    renderWindow = new BrowserWindowClass({
+      show: false,
+      width: DESKTOP_SHARE_IMAGE_WIDTH,
+      height: DESKTOP_SHARE_IMAGE_INITIAL_HEIGHT,
+      ...(isMac ? { enableLargerThanScreen: true } : {}),
+      useContentSize: true,
+      backgroundColor: '#eef4fd',
+      webPreferences: {
+        nodeIntegration: false,
+        contextIsolation: true,
+        sandbox: true,
+        backgroundThrottling: false,
+      },
+    });
+    renderWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    renderWindow.webContents.on('will-navigate', (event, navigationUrl) => {
+      if (navigationUrl !== targetUrl) {
+        event.preventDefault();
+      }
+    });
+
+    await renderWindow.loadURL(targetUrl);
+    const pageMetrics = await renderWindow.webContents.executeJavaScript(`({
+      contentType: document.contentType,
+      width: Math.ceil(Math.max(document.documentElement.scrollWidth, document.body.scrollWidth)),
+      height: Math.ceil(Math.max(document.documentElement.scrollHeight, document.body.scrollHeight))
+    })`);
+    if (!pageMetrics || pageMetrics.contentType !== 'text/html') {
+      throw new Error('Desktop share image source did not return HTML');
+    }
+    if (
+      !Number.isFinite(pageMetrics.width)
+      || pageMetrics.width !== DESKTOP_SHARE_IMAGE_WIDTH
+      || !Number.isFinite(pageMetrics.height)
+      || pageMetrics.height < 1
+      || pageMetrics.height > DESKTOP_SHARE_IMAGE_MAX_HEIGHT
+    ) {
+      throw new Error(`Desktop share image has invalid dimensions: ${pageMetrics.width}x${pageMetrics.height}`);
+    }
+
+    renderWindow.setContentSize(DESKTOP_SHARE_IMAGE_WIDTH, pageMetrics.height);
+    await renderWindow.webContents.executeJavaScript(
+      'new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))'
+    );
+    const image = await renderWindow.webContents.capturePage({
+      x: 0,
+      y: 0,
+      width: DESKTOP_SHARE_IMAGE_WIDTH,
+      height: pageMetrics.height,
+    });
+    if (!image || image.isEmpty()) {
+      throw new Error('Desktop share image capture returned an empty image');
+    }
+
+    const png = image.toPNG();
+    return png.buffer.slice(png.byteOffset, png.byteOffset + png.byteLength);
+  } finally {
+    if (renderWindow && !renderWindow.isDestroyed()) {
+      renderWindow.destroy();
+    }
+  }
 }
 
 function isWindowsNsisInstalledApp() {
@@ -1070,8 +1499,8 @@ function isWindowsNsisInstalledApp() {
     return false;
   }
 
-  const appDir = path.dirname(app.getPath("exe"));
-  return fs.existsSync(path.join(appDir, "Uninstall Daily Stock Analysis.exe"));
+  const appDir = path.dirname(app.getPath('exe'));
+  return fs.existsSync(path.join(appDir, 'Uninstall Daily Stock Analysis.exe'));
 }
 
 function getElectronAutoUpdater() {
@@ -1085,12 +1514,10 @@ function getElectronAutoUpdater() {
   }
 
   try {
-    electronAutoUpdater = require("electron-updater").autoUpdater;
+    electronAutoUpdater = require('electron-updater').autoUpdater;
   } catch (error) {
     electronAutoUpdater = null;
-    logLine(
-      `[update] electron-updater unavailable: ${error instanceof Error ? error.message : String(error)}`,
-    );
+    logLine(`[update] electron-updater unavailable: ${error instanceof Error ? error.message : String(error)}`);
   }
 
   return electronAutoUpdater;
@@ -1109,45 +1536,37 @@ function resolveReleasePageUrlForVersion(version) {
 }
 
 function resolveUpdaterLatestVersion(updateInfo = {}) {
-  return normalizeVersionString(
-    updateInfo.version || updateInfo.tag || updateInfo.releaseName,
-  );
+  return normalizeVersionString(updateInfo.version || updateInfo.tag || updateInfo.releaseName);
 }
 
 function buildElectronUpdaterState(status, updateInfo = {}, extraState = {}) {
-  const latestVersion = normalizeVersionString(
-    extraState.latestVersion || resolveUpdaterLatestVersion(updateInfo),
-  );
+  const latestVersion = normalizeVersionString(extraState.latestVersion || resolveUpdaterLatestVersion(updateInfo));
   return buildUpdateState({
     status,
     updateMode: UPDATE_MODE.AUTO,
     currentVersion: resolveDesktopVersion(),
     latestVersion,
     releaseUrl: resolveReleasePageUrlForVersion(latestVersion),
-    publishedAt:
-      typeof updateInfo.releaseDate === "string" ? updateInfo.releaseDate : "",
-    releaseName:
-      typeof updateInfo.releaseName === "string" ? updateInfo.releaseName : "",
-    tagName: latestVersion ? `v${latestVersion}` : "",
+    publishedAt: typeof updateInfo.releaseDate === 'string' ? updateInfo.releaseDate : '',
+    releaseName: typeof updateInfo.releaseName === 'string' ? updateInfo.releaseName : '',
+    tagName: latestVersion ? `v${latestVersion}` : '',
     ...extraState,
   });
 }
 
 function sanitizeReleaseUrl(candidateUrl) {
-  if (typeof candidateUrl !== "string" || !candidateUrl.trim()) {
+  if (typeof candidateUrl !== 'string' || !candidateUrl.trim()) {
     return RELEASES_PAGE_URL;
   }
 
   try {
     const parsed = new URL(candidateUrl.trim());
     const allowedReleasePathPrefix = `/${GITHUB_OWNER}/${GITHUB_REPO}/releases`;
-    const isGithubHost = parsed.origin === "https://github.com";
+    const isGithubHost = parsed.origin === 'https://github.com';
     const isRepositoryReleasePath =
       parsed.pathname === allowedReleasePathPrefix ||
       parsed.pathname.startsWith(`${allowedReleasePathPrefix}/`);
-    return isGithubHost && isRepositoryReleasePath
-      ? parsed.toString()
-      : RELEASES_PAGE_URL;
+    return isGithubHost && isRepositoryReleasePath ? parsed.toString() : RELEASES_PAGE_URL;
   } catch (_error) {
     return RELEASES_PAGE_URL;
   }
@@ -1157,7 +1576,7 @@ function broadcastDesktopUpdateState() {
   if (!mainWindow || mainWindow.isDestroyed()) {
     return;
   }
-  mainWindow.webContents.send("desktop:update-state", desktopUpdateState);
+  mainWindow.webContents.send('desktop:update-state', desktopUpdateState);
 }
 
 function setDesktopUpdateState(nextState) {
@@ -1176,10 +1595,7 @@ async function maybePromptDesktopUpdate(state) {
   if (state.updateMode === UPDATE_MODE.AUTO) {
     return;
   }
-  if (
-    !state.latestVersion ||
-    state.latestVersion === lastNotifiedUpdateVersion
-  ) {
+  if (!state.latestVersion || state.latestVersion === lastNotifiedUpdateVersion) {
     return;
   }
   if (!mainWindow || mainWindow.isDestroyed()) {
@@ -1187,14 +1603,13 @@ async function maybePromptDesktopUpdate(state) {
   }
 
   lastNotifiedUpdateVersion = state.latestVersion;
-  const currentVersion =
-    state.currentVersion || resolveDesktopVersion() || "当前版本";
+  const currentVersion = state.currentVersion || resolveDesktopVersion() || '当前版本';
   const result = await dialog.showMessageBox(mainWindow, {
-    type: "info",
-    buttons: ["稍后", "前往下载"],
+    type: 'info',
+    buttons: ['稍后', '前往下载'],
     defaultId: 1,
     cancelId: 0,
-    title: "发现新版本",
+    title: '发现新版本',
     message: `检测到桌面端新版本 ${state.latestVersion}`,
     detail: `当前版本 ${currentVersion}。新版本将跳转到 GitHub Releases 下载页，不会静默下载或自动安装。`,
     noLink: true,
@@ -1208,22 +1623,22 @@ async function maybePromptDesktopUpdate(state) {
 async function installDownloadedUpdate() {
   const updater = getElectronAutoUpdater();
   if (!updater) {
-    throw new Error("当前运行模式不支持自动安装更新。");
+    throw new Error('当前运行模式不支持自动安装更新。');
   }
   if (desktopUpdateState?.status !== UPDATE_STATUS.UPDATE_DOWNLOADED) {
-    throw new Error("更新尚未下载完成，无法自动安装。");
+    throw new Error('更新尚未下载完成，无法自动安装。');
   }
 
   setDesktopUpdateState({
     status: UPDATE_STATUS.INSTALLING,
     updateMode: UPDATE_MODE.AUTO,
-    latestVersion: desktopUpdateState?.latestVersion || "",
+    latestVersion: desktopUpdateState?.latestVersion || '',
     releaseUrl: desktopUpdateState?.releaseUrl || RELEASES_PAGE_URL,
-    message: "正在重启并安装更新...",
+    message: '正在重启并安装更新...',
   });
   let backupRoot = null;
   try {
-    logLine("[update] stop backend and backup runtime data before install");
+    logLine('[update] stop backend and backup runtime data before install');
     await stopBackend();
     backupRoot = resolveUpdateBackupRoot();
     cleanupUpdateBackupRoot();
@@ -1238,7 +1653,7 @@ async function installDownloadedUpdate() {
             status: UPDATE_STATUS.ERROR,
             updateMode: UPDATE_MODE.AUTO,
             currentVersion: resolveDesktopVersion(),
-            latestVersion: desktopUpdateState?.latestVersion || "",
+            latestVersion: desktopUpdateState?.latestVersion || '',
             releaseUrl: desktopUpdateState?.releaseUrl || RELEASES_PAGE_URL,
             checkedAt: new Date().toISOString(),
             message: `更新安装准备失败：${error instanceof Error ? error.message : String(error)}`,
@@ -1250,32 +1665,23 @@ async function installDownloadedUpdate() {
       }
     }
 
-    logLine("[update] quit and install requested");
-    updater.quitAndInstall(false, true);
+    logLine('[update] silent quit and install requested');
+    updater.quitAndInstall(true, true);
     return true;
   } catch (error) {
     if (backupRoot) {
       cleanupUpdateBackupRoot();
     }
-    logLine(
-      `[update] install downloaded update failed: ${error instanceof Error ? error.message : String(error)}`,
-    );
+    logLine(`[update] install downloaded update failed: ${error instanceof Error ? error.message : String(error)}`);
     throw error;
   }
 }
 
 async function maybePromptInstallDownloadedUpdate(state) {
-  if (
-    !state ||
-    state.status !== UPDATE_STATUS.UPDATE_DOWNLOADED ||
-    state.updateMode !== UPDATE_MODE.AUTO
-  ) {
+  if (!state || state.status !== UPDATE_STATUS.UPDATE_DOWNLOADED || state.updateMode !== UPDATE_MODE.AUTO) {
     return;
   }
-  if (
-    !state.latestVersion ||
-    state.latestVersion === lastPromptedInstallVersion
-  ) {
+  if (!state.latestVersion || state.latestVersion === lastPromptedInstallVersion) {
     return;
   }
   if (!mainWindow || mainWindow.isDestroyed()) {
@@ -1284,13 +1690,13 @@ async function maybePromptInstallDownloadedUpdate(state) {
 
   lastPromptedInstallVersion = state.latestVersion;
   const result = await dialog.showMessageBox(mainWindow, {
-    type: "info",
-    buttons: ["稍后", "立即重启安装"],
+    type: 'info',
+    buttons: ['稍后', '立即重启安装'],
     defaultId: 1,
     cancelId: 0,
-    title: "更新已下载",
+    title: '更新已下载',
     message: `桌面端新版本 ${state.latestVersion} 已下载`,
-    detail: "重启应用后会自动完成安装。未保存的设置草稿请先保存。",
+    detail: '重启应用后会自动完成安装。未保存的设置草稿请先保存。',
     noLink: true,
   });
 
@@ -1304,12 +1710,8 @@ async function maybePromptInstallDownloadedUpdate(state) {
         status: UPDATE_STATUS.ERROR,
         updateMode: UPDATE_MODE.AUTO,
         currentVersion: resolveDesktopVersion(),
-        latestVersion:
-          state.latestVersion || desktopUpdateState?.latestVersion || "",
-        releaseUrl:
-          state.releaseUrl ||
-          desktopUpdateState?.releaseUrl ||
-          RELEASES_PAGE_URL,
+        latestVersion: state.latestVersion || desktopUpdateState?.latestVersion || '',
+        releaseUrl: state.releaseUrl || desktopUpdateState?.releaseUrl || RELEASES_PAGE_URL,
         checkedAt: new Date().toISOString(),
         message: `更新安装失败：${message}。可先保存草稿并前往下载页，或稍后重试。`,
       });
@@ -1325,96 +1727,80 @@ function configureElectronAutoUpdater() {
 
   updater.autoDownload = true;
   updater.autoInstallOnAppQuit = false;
+  if (isWindows && app.isPackaged) {
+    const installDirectory = path.dirname(app.getPath('exe'));
+    if (installDirectory) {
+      updater.installDirectory = installDirectory;
+      logLine(`[update] auto updater install directory set to ${updater.installDirectory}`);
+    }
+  }
 
-  updater.on("checking-for-update", () => {
+  updater.on('checking-for-update', () => {
     setDesktopUpdateState({
       status: UPDATE_STATUS.CHECKING,
       updateMode: UPDATE_MODE.AUTO,
       currentVersion: resolveDesktopVersion(),
-      message: "正在检查桌面端更新...",
+      message: '正在检查桌面端更新...',
     });
   });
 
-  updater.on("update-available", (info = {}) => {
-    const latestVersion = resolveUpdaterLatestVersion(info) || "最新版本";
-    const nextState = buildElectronUpdaterState(
-      UPDATE_STATUS.UPDATE_AVAILABLE,
-      info,
-      {
-        message: `发现新版本 ${latestVersion}，正在后台下载更新...`,
-      },
-    );
+  updater.on('update-available', (info = {}) => {
+    const latestVersion = resolveUpdaterLatestVersion(info) || '最新版本';
+    const nextState = buildElectronUpdaterState(UPDATE_STATUS.UPDATE_AVAILABLE, info, {
+      message: `发现新版本 ${latestVersion}，正在后台下载更新...`,
+    });
     setDesktopUpdateState(nextState);
-    logLine(
-      `[update] auto update available latest=${nextState.latestVersion || "unknown"}`,
-    );
+    logLine(`[update] auto update available latest=${nextState.latestVersion || 'unknown'}`);
   });
 
-  updater.on("update-not-available", (info = {}) => {
-    const nextState = buildElectronUpdaterState(
-      UPDATE_STATUS.UP_TO_DATE,
-      info,
-      {
-        message: "当前桌面端已是最新版本。",
-      },
-    );
+  updater.on('update-not-available', (info = {}) => {
+    const nextState = buildElectronUpdaterState(UPDATE_STATUS.UP_TO_DATE, info, {
+      message: '当前桌面端已是最新版本。',
+    });
     setDesktopUpdateState(nextState);
-    logLine(
-      `[update] auto update not available current=${nextState.currentVersion || "unknown"}`,
-    );
+    logLine(`[update] auto update not available current=${nextState.currentVersion || 'unknown'}`);
   });
 
-  updater.on("download-progress", (progress = {}) => {
+  updater.on('download-progress', (progress = {}) => {
     const percent = normalizeDownloadPercent(progress.percent);
     const nextState = setDesktopUpdateState({
       status: UPDATE_STATUS.DOWNLOADING,
       updateMode: UPDATE_MODE.AUTO,
-      latestVersion: desktopUpdateState?.latestVersion || "",
+      latestVersion: desktopUpdateState?.latestVersion || '',
       releaseUrl: desktopUpdateState?.releaseUrl || RELEASES_PAGE_URL,
       downloadPercent: percent,
       downloadedBytes: progress.transferred,
       totalBytes: progress.total,
       message:
         percent === null
-          ? "正在下载桌面端更新..."
+          ? '正在下载桌面端更新...'
           : `正在下载桌面端更新（${percent.toFixed(percent % 1 === 0 ? 0 : 1)}%）...`,
     });
-    logLine(
-      `[update] download progress percent=${nextState.downloadPercent ?? "unknown"}`,
-    );
+    logLine(`[update] download progress percent=${nextState.downloadPercent ?? 'unknown'}`);
   });
 
-  updater.on("update-downloaded", (info = {}) => {
-    const latestVersion =
-      resolveUpdaterLatestVersion(info) ||
-      desktopUpdateState?.latestVersion ||
-      "";
-    const nextState = buildElectronUpdaterState(
-      UPDATE_STATUS.UPDATE_DOWNLOADED,
-      info,
-      {
-        latestVersion,
-        downloadPercent: 100,
-        message: latestVersion
-          ? `新版本 ${latestVersion} 已下载，可重启应用完成安装。`
-          : "新版本已下载，可重启应用完成安装。",
-      },
-    );
+  updater.on('update-downloaded', (info = {}) => {
+    const latestVersion = resolveUpdaterLatestVersion(info) || desktopUpdateState?.latestVersion || '';
+    const nextState = buildElectronUpdaterState(UPDATE_STATUS.UPDATE_DOWNLOADED, info, {
+      latestVersion,
+      downloadPercent: 100,
+      message: latestVersion
+        ? `新版本 ${latestVersion} 已下载，可重启应用完成安装。`
+        : '新版本已下载，可重启应用完成安装。',
+    });
     setDesktopUpdateState(nextState);
-    logLine(
-      `[update] downloaded latest=${nextState.latestVersion || "unknown"}`,
-    );
+    logLine(`[update] downloaded latest=${nextState.latestVersion || 'unknown'}`);
     void maybePromptInstallDownloadedUpdate(nextState);
   });
 
-  updater.on("error", (error) => {
+  updater.on('error', (error) => {
     const message = error instanceof Error ? error.message : String(error);
     logLine(`[update] auto updater failed: ${message}`);
     setDesktopUpdateState({
       status: UPDATE_STATUS.ERROR,
       updateMode: UPDATE_MODE.AUTO,
       currentVersion: resolveDesktopVersion(),
-      latestVersion: desktopUpdateState?.latestVersion || "",
+      latestVersion: desktopUpdateState?.latestVersion || '',
       releaseUrl: desktopUpdateState?.releaseUrl || RELEASES_PAGE_URL,
       checkedAt: new Date().toISOString(),
       message: `自动更新失败：${message}`,
@@ -1428,7 +1814,7 @@ function configureElectronAutoUpdater() {
 async function performElectronUpdaterCheck({ manual = false } = {}) {
   const updater = configureElectronAutoUpdater();
   if (!updater) {
-    throw new Error("当前平台不支持自动安装更新。");
+    throw new Error('当前平台不支持自动安装更新。');
   }
   if (electronUpdateCheckInFlight) {
     return desktopUpdateState;
@@ -1439,7 +1825,7 @@ async function performElectronUpdaterCheck({ manual = false } = {}) {
     status: UPDATE_STATUS.CHECKING,
     updateMode: UPDATE_MODE.AUTO,
     currentVersion: resolveDesktopVersion(),
-    message: manual ? "正在检查桌面端更新..." : "正在后台检查桌面端更新...",
+    message: manual ? '正在检查桌面端更新...' : '正在后台检查桌面端更新...',
   });
 
   try {
@@ -1453,7 +1839,7 @@ async function performElectronUpdaterCheck({ manual = false } = {}) {
       updateMode: UPDATE_MODE.AUTO,
       currentVersion: resolveDesktopVersion(),
       checkedAt: new Date().toISOString(),
-      message: manual ? `检查更新失败：${message}` : "",
+      message: manual ? `检查更新失败：${message}` : '',
     });
     return nextState;
   } finally {
@@ -1461,26 +1847,28 @@ async function performElectronUpdaterCheck({ manual = false } = {}) {
   }
 }
 
-async function performDesktopUpdateCheck({
-  manual = false,
-  notify = false,
-} = {}) {
+async function performDesktopUpdateCheck({ manual = false, notify = false } = {}) {
   if (canUseElectronAutoUpdater()) {
     return performElectronUpdaterCheck({ manual, notify });
   }
 
+  if (desktopUpdateCheckInFlight) {
+    return desktopUpdateState;
+  }
+
+  desktopUpdateCheckInFlight = true;
   const currentVersion = resolveDesktopVersion();
   setDesktopUpdateState({
     status: UPDATE_STATUS.CHECKING,
     currentVersion,
-    message: manual ? "正在检查桌面端更新..." : "正在后台检查桌面端更新...",
+    message: manual ? '正在检查桌面端更新...' : '正在后台检查桌面端更新...',
   });
 
   try {
-    const nextState = await checkForDesktopUpdates({ currentVersion });
+    const nextState = await desktopUpdateChecker({ currentVersion });
     const resolvedState = setDesktopUpdateState(nextState);
     logLine(
-      `[update] status=${resolvedState.status} current=${resolvedState.currentVersion || "unknown"} latest=${resolvedState.latestVersion || "unknown"}`,
+      `[update] status=${resolvedState.status} current=${resolvedState.currentVersion || 'unknown'} latest=${resolvedState.latestVersion || 'unknown'}`
     );
     if (notify) {
       await maybePromptDesktopUpdate(resolvedState);
@@ -1503,35 +1891,465 @@ async function performDesktopUpdateCheck({
       status: UPDATE_STATUS.IDLE,
       currentVersion,
       checkedAt: new Date().toISOString(),
-      message: "",
+      message: '',
     });
+  } finally {
+    desktopUpdateCheckInFlight = false;
   }
 }
 
-ipcMain.handle("desktop:get-update-state", () => desktopUpdateState);
-ipcMain.handle("desktop:check-for-updates", () =>
-  performDesktopUpdateCheck({ manual: true }),
-);
-ipcMain.handle("desktop:install-downloaded-update", () =>
-  installDownloadedUpdate(),
-);
-ipcMain.handle("desktop:open-release-page", async (_event, releaseUrl) => {
+function resolveLogsDirPath() {
+  if (logFilePath) {
+    return path.dirname(logFilePath);
+  }
+  return path.join(resolveAppDir(), 'logs');
+}
+
+function buildStartupState(overrides = {}) {
+  const resolvedLogDir = resolveLogsDirPath();
+  const resolvedLogFile = logFilePath || path.join(resolvedLogDir, 'desktop.log');
+  return {
+    stage: STARTUP_STAGE.INITIALIZING,
+    failedStage: null,
+    error: null,
+    elapsedMs: 0,
+    attempts: 0,
+    port: null,
+    host: null,
+    platform: process.platform,
+    arch: process.arch,
+    version: resolveDesktopVersion(),
+    ...(desktopStartupState || {}),
+    logDir: overrides.logDir || resolvedLogDir,
+    logFilePath: overrides.logFilePath || resolvedLogFile,
+    ...overrides,
+  };
+}
+
+function broadcastDesktopStartupState(state) {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return;
+  }
+  try {
+    mainWindow.webContents.send('desktop:startup-state', state);
+  } catch (error) {
+    console.error(error);
+  }
+}
+
+function setDesktopStartupState(overrides = {}) {
+  desktopStartupState = buildStartupState(overrides);
+  broadcastDesktopStartupState(desktopStartupState);
+  return desktopStartupState;
+}
+
+function redactDiagnosticText(text) {
+  if (typeof text !== 'string' || !text) {
+    return '';
+  }
+  const sensitiveKeyPattern = '[A-Z0-9_]*(?:API_KEY|API_KEYS|SECRET|TOKEN|PASSWORD|PASSWD|WEBHOOK_URL|AUTH_HEADER|PRIVATE_KEY|ACCESS_KEY)[A-Z0-9_]*';
+  const quotedKeyValRe = new RegExp(
+    `(["']?)(\\b${sensitiveKeyPattern})\\1(\\s*[:=]\\s*)(["'])(?:(?:\\\\.|(?!\\4)[^\\r\\n])*(\\4)|[^\\r\\n]*)`,
+    'gi'
+  );
+  const unquotedKeyValRe = new RegExp(
+    `(["']?)(\\b${sensitiveKeyPattern})\\1(\\s*[:=]\\s*)([^\\s'"#;}\\],]+(?:\\s*,\\s*(?![A-Za-z0-9_"'-]+\\s*[:=])[^\\s'"#;}\\],]+)*)`,
+    'gi'
+  );
+  return text
+    .replace(/\b((?:Bearer|Basic)\s+)(['"]?)[^\s,'";}\]]+\2/gi, '$1$2***$2')
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^@\s/]+:[^@\s/]+@/gi, '$1***:***@')
+    .replace(/([?&](?:key|api_key|token|access_token|secret)=)[^&\s'"]+/gi, '$1***')
+    .replace(quotedKeyValRe, (_match, kq, key, sep, vq, closeQ = '') => `${kq}${key}${kq}${sep}${vq}***${closeQ}`)
+    .replace(unquotedKeyValRe, '$1$2$1$3***')
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{12,}|AIza[A-Za-z0-9_-]{12,}|tvly-[A-Za-z0-9_-]{8,}|gsk_[A-Za-z0-9_-]{8,})\b/g, '***');
+}
+
+function readRecentLogLines(filePath, maxLines = 30) {
+  if (filePath && fs.existsSync(filePath)) {
+    try {
+      const content = fs.readFileSync(filePath, 'utf-8');
+      const lines = content
+        .split(/\r?\n/)
+        .map((line) => line.trimEnd())
+        .filter(Boolean);
+      if (lines.length > 0) {
+        return lines.slice(-maxLines);
+      }
+    } catch (_error) {
+    }
+  }
+  return recentStartupLogs.slice(-maxLines);
+}
+
+function buildStartupDiagnosticReport({
+  startupState = desktopStartupState || buildStartupState(),
+  logLines = null,
+  maxLines = 30,
+} = {}) {
+  const effectiveState = buildStartupState(startupState);
+  const rawLines = Array.isArray(logLines)
+    ? logLines.slice(-maxLines)
+    : readRecentLogLines(effectiveState.logFilePath, maxLines);
+  const sanitizedLines = rawLines.map((line) => redactDiagnosticText(String(line)));
+
+  const headerLines = [
+    'Daily Stock Analysis Desktop Startup Diagnostics',
+    `Version: ${effectiveState.version || 'unknown'}`,
+    `Platform: ${effectiveState.platform} (${effectiveState.arch})`,
+    `OS Release: ${os.release()}`,
+    `Packaged: ${Boolean(app.isPackaged)}`,
+    `Stage: ${effectiveState.stage}${effectiveState.failedStage ? ` (failed at: ${effectiveState.failedStage})` : ''}`,
+    `Elapsed: ${effectiveState.elapsedMs}ms (health probes: ${effectiveState.attempts})`,
+    `Backend Target: ${effectiveState.host || 'n/a'}:${effectiveState.port || 'n/a'}`,
+    `Error: ${redactDiagnosticText(effectiveState.error || 'none')}`,
+    `Log File: ${effectiveState.logFilePath}`,
+    `--- Recent Logs (last ${sanitizedLines.length} lines) ---`,
+  ];
+
+  return [...headerLines, ...(sanitizedLines.length ? sanitizedLines : ['(no log entries captured)'])].join('\n');
+}
+
+function assertMainWindowSender(event, actionName) {
+  if (event && event.sender && mainWindow && !mainWindow.isDestroyed() && event.sender !== mainWindow.webContents) {
+    throw new Error(`${actionName} request did not originate from the desktop window`);
+  }
+}
+
+async function openDesktopLogsDir() {
+  const logDir = resolveLogsDirPath();
+  ensureDirectory(logDir);
+  if (shell && typeof shell.openPath === 'function') {
+    const openError = await shell.openPath(logDir);
+    if (openError) {
+      return { ok: false, path: logDir, error: String(openError) };
+    }
+    return { ok: true, path: logDir, error: '' };
+  }
+  return { ok: false, path: logDir, error: 'shell.openPath is unavailable' };
+}
+
+function copyDesktopStartupDiagnostics() {
+  const report = buildStartupDiagnosticReport();
+  if (clipboard && typeof clipboard.writeText === 'function') {
+    clipboard.writeText(report);
+    return { ok: true, text: report, error: '' };
+  }
+  return { ok: false, text: report, error: 'clipboard.writeText is unavailable' };
+}
+
+function formatStartupError(error) {
+  if (error instanceof Error) {
+    return error.message || String(error);
+  }
+  return String(error || 'Unknown startup error');
+}
+
+function isWindowOnLoadingPage() {
+  if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.webContents) {
+    return false;
+  }
+  if (typeof mainWindow.webContents.getURL !== 'function') {
+    return true;
+  }
+  const currentUrl = String(mainWindow.webContents.getURL() || '');
+  return !currentUrl || currentUrl.includes('loading.html');
+}
+
+async function runDesktopStartupSequence({ restoreFailed = lastStartupRestoreFailed, isRetry = false } = {}) {
+  if (startupLaunchInFlight) {
+    return desktopStartupState || buildStartupState();
+  }
+  startupLaunchInFlight = true;
+  lastStartupRestoreFailed = Boolean(restoreFailed);
+
+  const loadingPath = path.join(__dirname, 'renderer', 'loading.html');
+  const startupStartedAt = Date.now();
+  const logStartup = (message) => {
+    logLine(`[startup +${Date.now() - startupStartedAt}ms] ${message}`);
+  };
+
+  let currentPhase = STARTUP_STAGE.INITIALIZING;
+
+  try {
+    if (isRetry) {
+      logStartup('Retrying desktop startup sequence');
+      const previousStopped = await stopBackend();
+      const previousStillRunning = Boolean(
+        backendProcess && backendProcess.exitCode === null && !backendProcess.signalCode
+      );
+      if (!previousStopped || previousStillRunning) {
+        const stopError = 'Previous backend process did not exit in time; please quit and reopen the app before retrying.';
+        logStartup(`Aborting retry: ${stopError}`);
+        setDesktopStartupState({
+          stage: STARTUP_STAGE.ERROR,
+          failedStage: STARTUP_STAGE.STARTING_BACKEND,
+          error: stopError,
+          elapsedMs: Date.now() - startupStartedAt,
+        });
+        if (mainWindow && !mainWindow.isDestroyed() && !isWindowOnLoadingPage()) {
+          await mainWindow.loadFile(loadingPath);
+        }
+        return desktopStartupState;
+      }
+      backendStartError = null;
+      if (mainWindow && !mainWindow.isDestroyed() && !isWindowOnLoadingPage()) {
+        await mainWindow.loadFile(loadingPath);
+      }
+    }
+
+    setDesktopStartupState({
+      stage: STARTUP_STAGE.INITIALIZING,
+      failedStage: null,
+      error: null,
+      elapsedMs: 0,
+      attempts: 0,
+      port: null,
+      host: null,
+    });
+
+    const appDir = resolveAppDir();
+    const envPath = path.join(appDir, '.env');
+    ensureEnvFile(envPath);
+    logStartup(`Env file ready: ${envPath}`);
+
+    const backendBindHost = resolveBackendBindHost({ envFile: envPath });
+    const backendConnectHost = resolveDesktopConnectHost(backendBindHost);
+    logStartup(`Backend bind host=${backendBindHost}; desktop connect host=${backendConnectHost}`);
+
+    const portFindStartedAt = Date.now();
+    const port = await findAvailablePort(8000, 8100, backendBindHost);
+    logStartup(`Using port ${port} (selected in ${Date.now() - portFindStartedAt}ms)`);
+    desktopBackendOrigin = new URL(buildBackendUrl(backendConnectHost, port)).origin;
+    logStartup(`App directory=${appDir}`);
+
+    const dbPath = path.join(appDir, 'data', 'stock_analysis.db');
+    const logDir = path.join(appDir, 'logs');
+
+    currentPhase = STARTUP_STAGE.STARTING_BACKEND;
+    setDesktopStartupState({
+      stage: STARTUP_STAGE.STARTING_BACKEND,
+      failedStage: null,
+      error: null,
+      port,
+      host: backendConnectHost,
+      logDir,
+      logFilePath: logFilePath || path.join(logDir, 'desktop.log'),
+    });
+
+    try {
+      const launchInfo = startBackend({ port, envFile: envPath, dbPath, logDir, host: backendBindHost });
+      logStartup(`Backend launch mode=${launchInfo.mode}`);
+      logStartup(`Backend launch command=${launchInfo.command}`);
+      logStartup(`Backend launch cwd=${launchInfo.cwd}`);
+      logStartup('Waiting for backend health check');
+    } catch (error) {
+      logStartup(`Backend launch failed: ${String(error)}`);
+      setDesktopStartupState({
+        stage: STARTUP_STAGE.ERROR,
+        failedStage: STARTUP_STAGE.STARTING_BACKEND,
+        error: formatStartupError(error),
+        elapsedMs: Date.now() - startupStartedAt,
+      });
+      if (mainWindow && !mainWindow.isDestroyed() && !isWindowOnLoadingPage()) {
+        await mainWindow.loadFile(loadingPath);
+      }
+      return desktopStartupState;
+    }
+
+    currentPhase = STARTUP_STAGE.WAITING_HEALTH;
+    setDesktopStartupState({
+      stage: STARTUP_STAGE.WAITING_HEALTH,
+      failedStage: null,
+      error: null,
+      elapsedMs: Date.now() - startupStartedAt,
+      attempts: 0,
+    });
+
+    const healthUrl = buildBackendUrl(backendConnectHost, port, '/api/health');
+    let lastHealthProgressLogAt = 0;
+    const healthProgressLogIntervalMs = 2000;
+
+    const onHealthProgress = (event) => {
+      if (!event || event.type === 'probe_start') {
+        return;
+      }
+
+      if (event.type === 'ready') {
+        logStartup(`Health ready in ${event.elapsedMs}ms (attempts=${event.attempts})`);
+        setDesktopStartupState({
+          stage: STARTUP_STAGE.WAITING_HEALTH,
+          elapsedMs: event.elapsedMs,
+          attempts: event.attempts,
+        });
+        return;
+      }
+
+      if (event.type === 'aborted' || event.type === 'total_timeout' || event.type === 'final_error') {
+        const details = event.reason || event.message || '';
+        logStartup(`Health ${event.type} after ${event.elapsedMs}ms (attempts=${event.attempts}) ${details}`.trim());
+        setDesktopStartupState({
+          elapsedMs: event.elapsedMs,
+          attempts: event.attempts,
+        });
+        return;
+      }
+
+      const now = Date.now();
+      if (now - lastHealthProgressLogAt < healthProgressLogIntervalMs) {
+        return;
+      }
+
+      lastHealthProgressLogAt = now;
+      let detail = '';
+      if (event.type === 'probe_status') {
+        detail = `status=${event.statusCode}`;
+      } else if (event.type === 'probe_timeout') {
+        detail = `probeTimeout=${event.requestTimeoutMs}ms`;
+      } else if (event.type === 'probe_error') {
+        detail = `error=${event.errorCode}:${event.errorMessage}`;
+      }
+
+      logStartup(
+        `Waiting for backend health... elapsed=${event.elapsedMs}ms attempts=${event.attempts}${detail ? ` ${detail}` : ''}`
+      );
+      setDesktopStartupState({
+        stage: STARTUP_STAGE.WAITING_HEALTH,
+        elapsedMs: event.elapsedMs,
+        attempts: event.attempts,
+      });
+    };
+
+    const healthInfo = await waitForHealth(
+      healthUrl,
+      60000,
+      250,
+      1500,
+      () => {
+        if (backendStartError) {
+          return `backend start error: ${backendStartError.message}`;
+        }
+        if (!backendProcess) {
+          return 'backend process is unavailable';
+        }
+        if (backendProcess.exitCode !== null) {
+          return `backend exited with code ${backendProcess.exitCode}`;
+        }
+        if (backendProcess.signalCode) {
+          return `backend exited by signal ${backendProcess.signalCode}`;
+        }
+        return null;
+      },
+      onHealthProgress
+    );
+    logStartup(`Backend ready in ${healthInfo.elapsedMs}ms (${healthInfo.attempts} probes)`);
+
+    currentPhase = STARTUP_STAGE.LOADING_UI;
+    setDesktopStartupState({
+      stage: STARTUP_STAGE.LOADING_UI,
+      failedStage: null,
+      error: null,
+      elapsedMs: healthInfo.elapsedMs,
+      attempts: healthInfo.attempts,
+    });
+
+    const mainPageStartedAt = Date.now();
+    const mainPageUrl = buildMainPageUrl(port, Date.now(), backendConnectHost);
+    await mainWindow.loadURL(mainPageUrl);
+    logStartup(`Main page loadURL resolved in ${Date.now() - mainPageStartedAt}ms url=${mainPageUrl}`);
+    logStartup(`Main UI loaded in ${Date.now() - startupStartedAt}ms`);
+    setDesktopStartupState({
+      stage: STARTUP_STAGE.READY,
+      failedStage: null,
+      error: null,
+      elapsedMs: Date.now() - startupStartedAt,
+      attempts: healthInfo.attempts,
+    });
+    if (!restoreFailed) {
+      void performDesktopUpdateCheck({ notify: true });
+    }
+    return desktopStartupState;
+  } catch (error) {
+    logStartup(`Startup failed while waiting for health: ${String(error)}`);
+    setDesktopStartupState({
+      stage: STARTUP_STAGE.ERROR,
+      failedStage: currentPhase,
+      error: formatStartupError(error),
+      elapsedMs: Date.now() - startupStartedAt,
+    });
+    if (mainWindow && !mainWindow.isDestroyed() && !isWindowOnLoadingPage()) {
+      await mainWindow.loadFile(loadingPath);
+    }
+    return desktopStartupState;
+  } finally {
+    startupLaunchInFlight = false;
+  }
+}
+
+async function retryDesktopStartup() {
+  if (startupLaunchInFlight) {
+    return desktopStartupState || buildStartupState();
+  }
+  if (!desktopStartupState || desktopStartupState.stage !== STARTUP_STAGE.ERROR) {
+    return desktopStartupState || buildStartupState();
+  }
+  return runDesktopStartupSequence({ restoreFailed: lastStartupRestoreFailed, isRetry: true });
+}
+
+ipcMain.handle('desktop:get-update-state', () => desktopUpdateState);
+ipcMain.handle('desktop:check-for-updates', () => performDesktopUpdateCheck({ manual: true }));
+ipcMain.handle('desktop:install-downloaded-update', () => installDownloadedUpdate());
+ipcMain.handle('desktop:open-release-page', async (_event, releaseUrl) => {
   await shell.openExternal(sanitizeReleaseUrl(releaseUrl));
   return true;
 });
+ipcMain.handle('desktop:render-share-image', async (event, recordId) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+    throw new Error('Share image request did not originate from the desktop window');
+  }
+  try {
+    return await renderDesktopShareImage(recordId, { backendOrigin: desktopBackendOrigin });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    logLine(`[share-image] desktop render failed for record=${recordId}: ${message}`);
+    throw error;
+  }
+});
+ipcMain.handle('desktop:get-startup-state', () => desktopStartupState || buildStartupState());
+ipcMain.handle('desktop:retry-startup', async (event) => {
+  assertMainWindowSender(event, 'Startup retry');
+  return retryDesktopStartup();
+});
+ipcMain.handle('desktop:open-logs-dir', async (event) => {
+  assertMainWindowSender(event, 'Open logs directory');
+  return openDesktopLogsDir();
+});
+ipcMain.handle('desktop:copy-startup-diagnostics', (event) => {
+  assertMainWindowSender(event, 'Copy startup diagnostics');
+  return copyDesktopStartupDiagnostics();
+});
 
 async function createWindow() {
-  const restoreResult = isWindowsNsisInstalledApp()
-    ? restorePackagedRuntimeStateFromBackup()
-    : null;
+  desktopBackendOrigin = '';
+  const restoreResult = isWindowsNsisInstalledApp() ? restorePackagedRuntimeStateFromBackup() : null;
+  const macMigrationResult = migrateMacPackagedRuntimeState();
   initLogging();
+  if (macMigrationResult.migrated.length) {
+    logLine(`[migration] migrated macOS runtime files from ${macMigrationResult.sourceDir} to ${macMigrationResult.targetDir}: ${macMigrationResult.migrated.join(', ')}`);
+  }
+  if (macMigrationResult.skipped.length) {
+    logLine(`[migration] skipped existing macOS runtime files: ${macMigrationResult.skipped.join(', ')}`);
+  }
+  if (macMigrationResult.failed.length) {
+    logLine(`[migration] failed to migrate macOS runtime files: ${macMigrationResult.failed.join(', ')}`);
+  }
   const restoreFailed = Boolean(restoreResult && restoreResult.failed.length);
   const restoreIssueDetails = restoreResult
-    ? restoreResult.failed.join("；")
-    : "";
+    ? restoreResult.failed.join('；')
+    : '';
   const restoreErrorMessage = restoreFailed
     ? `上次更新安装未完成或恢复运行时文件失败，已保留备份目录 ${restoreResult.backupRoot}，请确认后手动恢复并重启应用。明细：${restoreIssueDetails}`
-    : "";
+    : '';
   setDesktopUpdateState({
     status: restoreFailed ? UPDATE_STATUS.ERROR : UPDATE_STATUS.IDLE,
     currentVersion: resolveDesktopVersion(),
@@ -1543,7 +2361,7 @@ async function createWindow() {
     logLine(`[startup +${Date.now() - startupStartedAt}ms] ${message}`);
   };
 
-  logStartup("createWindow started");
+  logStartup('createWindow started');
 
   mainWindow = new BrowserWindow({
     width: 1200,
@@ -1552,15 +2370,15 @@ async function createWindow() {
     minHeight: 640,
     backgroundColor: resolveWindowBackgroundColor(),
     webPreferences: {
-      preload: path.join(__dirname, "preload.js"),
+      preload: path.join(__dirname, 'preload.js'),
       nodeIntegration: false,
       contextIsolation: true,
       additionalArguments: [`--dsa-desktop-version=${app.getVersion()}`],
     },
   });
-  logStartup("BrowserWindow created");
+  logStartup('BrowserWindow created');
 
-  const loadingPath = path.join(__dirname, "renderer", "loading.html");
+  const loadingPath = path.join(__dirname, 'renderer', 'loading.html');
   const loadingPageStartedAt = Date.now();
   await mainWindow.loadFile(loadingPath);
   logStartup(`Loading page rendered in ${Date.now() - loadingPageStartedAt}ms`);
@@ -1571,173 +2389,54 @@ async function createWindow() {
     }
     mainWindow.setBackgroundColor(resolveWindowBackgroundColor());
   };
-  nativeTheme.on("updated", applyThemeBackground);
-  mainWindow.once("closed", () => {
-    nativeTheme.removeListener("updated", applyThemeBackground);
+  nativeTheme.on('updated', applyThemeBackground);
+  mainWindow.once('closed', () => {
+    nativeTheme.removeListener('updated', applyThemeBackground);
   });
 
   const webViewStartedAt = Date.now();
-  mainWindow.webContents.on("did-start-loading", () => {
-    logStartup("WebContents did-start-loading");
+  mainWindow.webContents.on('did-start-loading', () => {
+    logStartup('WebContents did-start-loading');
   });
-  mainWindow.webContents.on("dom-ready", () => {
-    logStartup(
-      `WebContents dom-ready (+${Date.now() - webViewStartedAt}ms after events attached)`,
-    );
+  mainWindow.webContents.on('dom-ready', () => {
+    logStartup(`WebContents dom-ready (+${Date.now() - webViewStartedAt}ms after events attached)`);
   });
-  mainWindow.webContents.on("did-finish-load", () => {
-    logStartup(
-      `WebContents did-finish-load (+${Date.now() - webViewStartedAt}ms after events attached)`,
-    );
+  mainWindow.webContents.on('did-finish-load', () => {
+    logStartup(`WebContents did-finish-load (+${Date.now() - webViewStartedAt}ms after events attached)`);
   });
   mainWindow.webContents.on(
-    "did-fail-load",
+    'did-fail-load',
     (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
       logStartup(
-        `WebContents did-fail-load code=${errorCode} mainFrame=${isMainFrame} url=${validatedURL} reason=${errorDescription}`,
+        `WebContents did-fail-load code=${errorCode} mainFrame=${isMainFrame} url=${validatedURL} reason=${errorDescription}`
       );
-    },
+    }
   );
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     shell.openExternal(url);
-    return { action: "deny" };
+    return { action: 'deny' };
   });
 
-  const appDir = resolveAppDir();
-  const envPath = path.join(appDir, ".env");
-  ensureEnvFile(envPath);
-  logStartup(`Env file ready: ${envPath}`);
-
-  const portFindStartedAt = Date.now();
-  const port = await findAvailablePort(8000, 8100);
-  logStartup(
-    `Using port ${port} (selected in ${Date.now() - portFindStartedAt}ms)`,
-  );
-  logStartup(`App directory=${appDir}`);
-
-  const dbPath = path.join(appDir, "data", "stock_analysis.db");
-  const logDir = path.join(appDir, "logs");
-
-  try {
-    const launchInfo = startBackend({ port, envFile: envPath, dbPath, logDir });
-    logStartup(`Backend launch mode=${launchInfo.mode}`);
-    logStartup(`Backend launch command=${launchInfo.command}`);
-    logStartup(`Backend launch cwd=${launchInfo.cwd}`);
-    logStartup("Waiting for backend health check");
-  } catch (error) {
-    logStartup(`Backend launch failed: ${String(error)}`);
-    const errorUrl = `file://${loadingPath}?error=${encodeURIComponent(String(error))}`;
-    await mainWindow.loadURL(errorUrl);
-    return;
-  }
-
-  const healthUrl = `http://127.0.0.1:${port}/api/health`;
-  let lastHealthProgressLogAt = 0;
-  const healthProgressLogIntervalMs = 2000;
-
-  const onHealthProgress = (event) => {
-    if (!event || event.type === "probe_start") {
-      return;
-    }
-
-    if (event.type === "ready") {
-      logStartup(
-        `Health ready in ${event.elapsedMs}ms (attempts=${event.attempts})`,
-      );
-      return;
-    }
-
-    if (
-      event.type === "aborted" ||
-      event.type === "total_timeout" ||
-      event.type === "final_error"
-    ) {
-      const details = event.reason || event.message || "";
-      logStartup(
-        `Health ${event.type} after ${event.elapsedMs}ms (attempts=${event.attempts}) ${details}`.trim(),
-      );
-      return;
-    }
-
-    const now = Date.now();
-    if (now - lastHealthProgressLogAt < healthProgressLogIntervalMs) {
-      return;
-    }
-
-    lastHealthProgressLogAt = now;
-    let detail = "";
-    if (event.type === "probe_status") {
-      detail = `status=${event.statusCode}`;
-    } else if (event.type === "probe_timeout") {
-      detail = `probeTimeout=${event.requestTimeoutMs}ms`;
-    } else if (event.type === "probe_error") {
-      detail = `error=${event.errorCode}:${event.errorMessage}`;
-    }
-
-    logStartup(
-      `Waiting for backend health... elapsed=${event.elapsedMs}ms attempts=${event.attempts}${detail ? ` ${detail}` : ""}`,
-    );
-  };
-
-  try {
-    const healthInfo = await waitForHealth(
-      healthUrl,
-      60000,
-      250,
-      1500,
-      () => {
-        if (backendStartError) {
-          return `backend start error: ${backendStartError.message}`;
-        }
-        if (!backendProcess) {
-          return "backend process is unavailable";
-        }
-        if (backendProcess.exitCode !== null) {
-          return `backend exited with code ${backendProcess.exitCode}`;
-        }
-        if (backendProcess.signalCode) {
-          return `backend exited by signal ${backendProcess.signalCode}`;
-        }
-        return null;
-      },
-      onHealthProgress,
-    );
-    logStartup(
-      `Backend ready in ${healthInfo.elapsedMs}ms (${healthInfo.attempts} probes)`,
-    );
-    const mainPageStartedAt = Date.now();
-    await mainWindow.loadURL(`http://127.0.0.1:${port}/`);
-    logStartup(
-      `Main page loadURL resolved in ${Date.now() - mainPageStartedAt}ms`,
-    );
-    logStartup(`Main UI loaded in ${Date.now() - startupStartedAt}ms`);
-    if (!restoreFailed) {
-      void performDesktopUpdateCheck({ notify: true });
-    }
-  } catch (error) {
-    logStartup(`Startup failed while waiting for health: ${String(error)}`);
-    const errorUrl = `file://${loadingPath}?error=${encodeURIComponent(String(error))}`;
-    await mainWindow.loadURL(errorUrl);
-  }
+  await runDesktopStartupSequence({ restoreFailed, isRetry: false });
 }
 
 app.whenReady().then(createWindow);
 
-app.on("activate", () => {
+app.on('activate', () => {
   if (BrowserWindow.getAllWindows().length === 0) {
     createWindow();
   }
 });
 
-app.on("window-all-closed", () => {
+app.on('window-all-closed', () => {
   void stopBackend();
-  if (process.platform !== "darwin") {
+  if (process.platform !== 'darwin') {
     app.quit();
   }
 });
 
-app.on("before-quit", () => {
+app.on('before-quit', () => {
   void stopBackend();
 });
 
@@ -1748,22 +2447,53 @@ module.exports = {
   LATEST_RELEASE_API_URL,
   RELEASES_PAGE_URL,
   DESKTOP_UPDATE_RUNTIME_RELATIVE_FILES,
+  STARTUP_STAGE,
   UPDATE_MODE,
   UPDATE_STATUS,
+  buildStartupDiagnosticReport,
+  buildStartupState,
   buildUpdateState,
+  backupPackagedRuntimeState,
+  buildBackendArgs,
   checkForDesktopUpdates,
   compareVersions,
+  copyDesktopStartupDiagnostics,
   evaluateReleaseUpdate,
+  buildBackendUrl,
+  buildBackendEnvironment,
+  extendMacDesktopBackendPath,
   extractReleaseMetadata,
   fetchLatestReleaseJson,
+  findAvailablePort,
+  buildMainPageUrl,
+  buildDesktopShareImageUrl,
+  migrateMacPackagedRuntimeState,
   normalizeVersionString,
+  openDesktopLogsDir,
   parseSemver,
+  readEnvFileValue,
+  redactDiagnosticText,
+  resolveAppDir,
+  resolveBackendBindHost,
+  resolveDesktopConnectHost,
+  renderDesktopShareImage,
   restorePackagedRuntimeStateFromBackup,
+  retryDesktopStartup,
   sanitizeReleaseUrl,
+  startBackend,
   stopBackend,
+  __getBackendProcessForTest() {
+    return backendProcess;
+  },
   __setBackendProcessForTest,
   __setMainWindowForTest(mainWindowRef = null) {
     mainWindow = mainWindowRef;
+  },
+  __setDesktopUpdateCheckerForTest(checker) {
+    desktopUpdateChecker = typeof checker === 'function' ? checker : checkForDesktopUpdates;
+  },
+  __setDesktopStartupStateForTest(state = null) {
+    desktopStartupState = state ? buildStartupState(state) : null;
   },
   waitForBackendExit,
 };

@@ -1,18 +1,30 @@
 export type SystemConfigCategory =
-  | "base"
-  | "data_source"
-  | "ai_model"
-  | "notification"
-  | "system"
-  | "agent"
-  | "backtest"
-  | "uncategorized";
+  | 'base'
+  | 'data_source'
+  | 'ai_model'
+  | 'notification'
+  | 'system'
+  | 'agent'
+  | 'backtest'
+  | 'uncategorized';
 
 export type SystemConfigDataType =
-  "string" | "integer" | "number" | "boolean" | "array" | "json" | "time";
+  | 'string'
+  | 'integer'
+  | 'number'
+  | 'boolean'
+  | 'array'
+  | 'json'
+  | 'time';
 
 export type SystemConfigUIControl =
-  "text" | "password" | "number" | "select" | "textarea" | "switch" | "time";
+  | 'text'
+  | 'password'
+  | 'number'
+  | 'select'
+  | 'textarea'
+  | 'switch'
+  | 'time';
 
 export interface SystemConfigOption {
   label: string;
@@ -69,17 +81,22 @@ export interface SystemConfigResponse {
   configVersion: string;
   maskToken: string;
   items: SystemConfigItem[];
+  llmYamlActive?: boolean;
+  llmModelProviders?: string[];
   updatedAt?: string;
 }
 
 export interface SetupStatusCheck {
   key: string;
   title: string;
-  category: "base" | "ai_model" | "agent" | "notification" | "system";
+  category: 'base' | 'ai_model' | 'agent' | 'notification' | 'system';
   required: boolean;
-  status: "configured" | "inherited" | "optional" | "needs_action";
+  status: 'configured' | 'inherited' | 'optional' | 'needs_action';
   message: string;
   nextStep?: string | null;
+  titleEn?: string | null;
+  messageEn?: string | null;
+  nextStepEn?: string | null;
 }
 
 export interface SetupStatusResponse {
@@ -88,6 +105,35 @@ export interface SetupStatusResponse {
   requiredMissingKeys: string[];
   nextStepKey?: string | null;
   checks: SetupStatusCheck[];
+}
+
+export type GenerationBackendHealthStatus = 'not_tested' | 'passed' | 'failed' | 'skipped';
+export type GenerationBackendSmokeMode = 'text' | 'json';
+
+export interface GenerationBackendStatus {
+  backendId: string;
+  backendType: 'litellm' | 'local_cli';
+  providerId: string;
+  available: boolean;
+  healthStatus: GenerationBackendHealthStatus;
+  supportsJson: boolean;
+  supportsTools: boolean;
+  supportsStream: boolean;
+  supportsVision: boolean;
+  isPrimary: boolean;
+  fallbackTarget?: string | null;
+  maxConcurrency: number;
+  usageAvailable: boolean;
+  lastErrorCode?: string | null;
+  lastErrorMessage?: string | null;
+}
+
+export interface GenerationBackendStatusResponse {
+  primaryBackendId: string;
+  fallbackBackendId?: string | null;
+  primary: GenerationBackendStatus;
+  fallback?: GenerationBackendStatus | null;
+  backends: GenerationBackendStatus[];
 }
 
 export interface ExportSystemConfigResponse {
@@ -99,6 +145,40 @@ export interface ExportSystemConfigResponse {
 export interface SystemConfigUpdateItem {
   key: string;
   value: string;
+}
+
+export interface GenerationBackendStatusPreviewRequest {
+  items?: SystemConfigUpdateItem[];
+  maskToken?: string;
+}
+
+export interface TestGenerationBackendRequest {
+  backendId?: string | null;
+  mode?: GenerationBackendSmokeMode;
+  items?: SystemConfigUpdateItem[];
+  maskToken?: string;
+  timeoutSeconds?: number | null;
+}
+
+export interface TestGenerationBackendResponse {
+  success: boolean;
+  mode: GenerationBackendSmokeMode;
+  message: string;
+  status: GenerationBackendStatus;
+}
+
+export interface AgentBackendStatusResponse {
+  backend: string;
+  available: boolean;
+  experimental: boolean;
+  version?: string | null;
+  errorCode?: string | null;
+  message?: string | null;
+}
+
+export interface AgentBackendStatusPreviewRequest {
+  items?: SystemConfigUpdateItem[];
+  maskToken?: string;
 }
 
 export interface UpdateSystemConfigRequest {
@@ -132,7 +212,7 @@ export interface ConfigValidationIssue {
   key: string;
   code: string;
   message: string;
-  severity: "error" | "warning";
+  severity: 'error' | 'warning';
   expected?: string;
   actual?: string;
 }
@@ -142,21 +222,43 @@ export interface ValidateSystemConfigResponse {
   issues: ConfigValidationIssue[];
 }
 
+export interface SchedulerStatusResponse {
+  enabled: boolean;
+  running: boolean;
+  scheduleTimes: string[];
+  nextRunAt?: string | null;
+  lastRunAt?: string | null;
+  lastSuccessAt?: string | null;
+  lastError?: string | null;
+  lastSkippedAt?: string | null;
+  lastSkipReason?: string | null;
+}
+
+export interface SchedulerRunNowResponse {
+  accepted: boolean;
+  running: boolean;
+  reason?: string;
+}
+
 export interface TestLLMChannelRequest {
   name: string;
   protocol: string;
+  apiSurface?: LLMApiSurface;
   baseUrl?: string;
   apiKey?: string;
   models: string[];
   enabled?: boolean;
   timeoutSeconds?: number;
   capabilityChecks?: LLMCapabilityCheck[];
+  useSavedSecret?: boolean;
 }
 
-export type LLMCapabilityCheck = "json" | "tools" | "vision" | "stream";
+export type LLMApiSurface = 'chat_completions' | 'responses';
+
+export type LLMCapabilityCheck = 'json' | 'tools' | 'vision' | 'stream';
 
 export interface LLMCapabilityCheckResult {
-  status: "passed" | "failed" | "skipped";
+  status: 'passed' | 'failed' | 'skipped';
   message: string;
   errorCode?: string | null;
   stage: string;
@@ -174,25 +276,27 @@ export interface TestLLMChannelResponse {
   retryable?: boolean | null;
   details?: Record<string, unknown>;
   resolvedProtocol?: string | null;
+  resolvedApiSurface?: LLMApiSurface | null;
   resolvedModel?: string | null;
   latencyMs?: number | null;
-  capabilityResults?: Partial<
-    Record<LLMCapabilityCheck, LLMCapabilityCheckResult>
-  >;
+  capabilityResults?: Partial<Record<LLMCapabilityCheck, LLMCapabilityCheckResult>>;
 }
 
 export type NotificationTestChannel =
-  | "wechat"
-  | "feishu"
-  | "telegram"
-  | "email"
-  | "pushover"
-  | "pushplus"
-  | "serverchan3"
-  | "custom"
-  | "discord"
-  | "slack"
-  | "astrbot";
+  | 'wechat'
+  | 'feishu'
+  | 'dingtalk'
+  | 'telegram'
+  | 'email'
+  | 'pushover'
+  | 'ntfy'
+  | 'gotify'
+  | 'pushplus'
+  | 'serverchan3'
+  | 'custom'
+  | 'discord'
+  | 'slack'
+  | 'astrbot';
 
 export interface NotificationTestAttempt {
   channel: NotificationTestChannel;
@@ -232,6 +336,7 @@ export interface DiscoverLLMChannelModelsRequest {
   apiKey?: string;
   models?: string[];
   timeoutSeconds?: number;
+  useSavedSecret?: boolean;
 }
 
 export interface DiscoverLLMChannelModelsResponse {

@@ -1,58 +1,80 @@
-import type React from "react";
-import { useState, useEffect, useCallback } from "react";
-import type { ParsedApiError } from "../../api/error";
-import { getParsedApiError } from "../../api/error";
-import { ApiErrorAlert, Card } from "../common";
-import { DashboardPanelHeader, DashboardStateBlock } from "../dashboard";
-import { historyApi } from "../../api/history";
-import type { NewsIntelItem, ReportLanguage } from "../../types/analysis";
-import {
-  getReportText,
-  normalizeReportLanguage,
-} from "../../utils/reportLanguage";
+import type React from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
+import type { ParsedApiError } from '../../api/error';
+import { getParsedApiError } from '../../api/error';
+import { ApiErrorAlert, Card } from '../common';
+import { DashboardPanelHeader, DashboardStateBlock } from '../dashboard';
+import { historyApi } from '../../api/history';
+import type { NewsIntelItem, ReportLanguage } from '../../types/analysis';
+import { getReportText, normalizeReportLanguage } from '../../utils/reportLanguage';
 
 interface ReportNewsProps {
-  recordId?: number; // 分析历史记录主键 ID
+  recordId?: number;  // 分析历史记录主键 ID
   limit?: number;
   language?: ReportLanguage;
 }
 
+const NEWS_SOURCE_TEXT = {
+  zh: {
+    sourceLabel: '相关资讯/后续检索',
+    sourceHint: '来源：报告页补充资讯；是否用于分析以输入数据块为准。',
+  },
+  en: {
+    sourceLabel: 'Related news / follow-up retrieval',
+    sourceHint: 'Source: supplemental report-page news; analysis input is shown in Input Blocks.',
+  },
+  ko: {
+    sourceLabel: '관련 뉴스 / 후속 검색',
+    sourceHint: '출처: 리포트 페이지 보충 뉴스이며, 분석 사용 여부는 입력 데이터 블록 기준입니다.',
+  },
+} as const;
+
 /**
  * 资讯区组件 - 终端风格
  */
-export const ReportNews: React.FC<ReportNewsProps> = ({
-  recordId,
-  limit = 8,
-  language = "zh",
-}) => {
+export const ReportNews: React.FC<ReportNewsProps> = ({ recordId, limit = 8, language = 'zh' }) => {
   const reportLanguage = normalizeReportLanguage(language);
   const text = getReportText(reportLanguage);
+  const sourceText = NEWS_SOURCE_TEXT[reportLanguage];
   const [isLoading, setIsLoading] = useState(false);
   const [items, setItems] = useState<NewsIntelItem[]>([]);
   const [error, setError] = useState<ParsedApiError | null>(null);
+  const requestIdRef = useRef(0);
 
   const fetchNews = useCallback(async () => {
     if (!recordId) return;
+    const requestId = requestIdRef.current + 1;
+    requestIdRef.current = requestId;
     setIsLoading(true);
     setError(null);
 
     try {
       const response = await historyApi.getNews(recordId, limit);
+      if (requestIdRef.current !== requestId) return;
       setItems(response.items || []);
     } catch (err) {
+      if (requestIdRef.current !== requestId) return;
       setError(getParsedApiError(err));
     } finally {
-      setIsLoading(false);
+      if (requestIdRef.current === requestId) {
+        setIsLoading(false);
+      }
     }
   }, [recordId, limit]);
 
   useEffect(() => {
+    requestIdRef.current += 1;
     setItems([]);
     setError(null);
+    setIsLoading(false);
 
     if (recordId) {
-      fetchNews();
+      void fetchNews();
     }
+
+    return () => {
+      requestIdRef.current += 1;
+    };
   }, [recordId, fetchNews]);
 
   if (!recordId) {
@@ -64,14 +86,14 @@ export const ReportNews: React.FC<ReportNewsProps> = ({
       <DashboardPanelHeader
         eyebrow={text.newsFeed}
         title={text.relatedNews}
-        actions={
+        actions={(
           <div className="flex items-center gap-2">
             {isLoading ? (
-              <div
-                className="home-spinner h-3.5 w-3.5 animate-spin border-2"
-                aria-hidden="true"
-              />
+              <div className="home-spinner h-3.5 w-3.5 animate-spin border-2" aria-hidden="true" />
             ) : null}
+            <span className="home-accent-chip px-2 py-0.5 text-xs text-muted-text">
+              {sourceText.sourceLabel}
+            </span>
             <button
               type="button"
               onClick={() => void fetchNews()}
@@ -81,8 +103,11 @@ export const ReportNews: React.FC<ReportNewsProps> = ({
               {text.refresh}
             </button>
           </div>
-        }
+        )}
       />
+      <p className="mb-3 text-xs leading-5 text-muted-text">
+        {sourceText.sourceHint}
+      </p>
 
       {error && !isLoading && (
         <ApiErrorAlert
@@ -94,7 +119,11 @@ export const ReportNews: React.FC<ReportNewsProps> = ({
       )}
 
       {isLoading && !error && (
-        <DashboardStateBlock compact loading title={text.loadingNews} />
+        <DashboardStateBlock
+          compact
+          loading
+          title={text.loadingNews}
+        />
       )}
 
       {!isLoading && !error && items.length === 0 && (
@@ -102,21 +131,11 @@ export const ReportNews: React.FC<ReportNewsProps> = ({
           compact
           title={text.noNews}
           description={text.noNewsDescription}
-          icon={
-            <svg
-              className="h-4 w-4"
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-            >
-              <path
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                strokeWidth={1.5}
-                d="M19 14l-7-7m0 0l-7 7m7-7v18"
-              />
+          icon={(
+            <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M19 14l-7-7m0 0l-7 7m7-7v18" />
             </svg>
-          }
+          )}
         />
       )}
 
@@ -147,12 +166,7 @@ export const ReportNews: React.FC<ReportNewsProps> = ({
                     aria-label={text.openLink}
                   >
                     {text.openLink}
-                    <svg
-                      className="w-3.5 h-3.5"
-                      fill="none"
-                      stroke="currentColor"
-                      viewBox="0 0 24 24"
-                    >
+                    <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                       <path
                         strokeLinecap="round"
                         strokeLinejoin="round"
@@ -165,6 +179,7 @@ export const ReportNews: React.FC<ReportNewsProps> = ({
               </div>
             </div>
           ))}
+
         </div>
       )}
     </Card>

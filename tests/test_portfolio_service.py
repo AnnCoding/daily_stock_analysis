@@ -8,7 +8,7 @@ import sqlite3
 import tempfile
 import threading
 import unittest
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
@@ -110,6 +110,42 @@ class PortfolioServiceTestCase(unittest.TestCase):
             self._save_close(self.service._normalize_symbol(symbol), close_date or date(2026, 1, 3), close)
         return aid
 
+    def test_event_writes_reject_non_finite_numbers_before_persistence(self) -> None:
+        account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+        cases = [
+            (self.service.record_trade, {
+                "symbol": "600519", "trade_date": date(2026, 1, 2),
+                "side": "buy", "quantity": 10, "price": 100,
+            }, ("quantity", "price", "fee", "tax")),
+            (self.service.record_cash_ledger, {
+                "event_date": date(2026, 1, 2), "direction": "in", "amount": 1000,
+            }, ("amount",)),
+            (self.service.record_corporate_action, {
+                "symbol": "600519", "effective_date": date(2026, 1, 2),
+                "action_type": "cash_dividend", "cash_dividend_per_share": 0,
+            }, ("cash_dividend_per_share", "split_ratio")),
+            (self.service.record_corporate_action, {
+                "symbol": "600519", "effective_date": date(2026, 1, 2),
+                "action_type": "split_adjustment", "split_ratio": 2,
+            }, ("split_ratio", "cash_dividend_per_share")),
+        ]
+        for write, payload, fields in cases:
+            for field in fields:
+                for value in (float("inf"), float("-inf"), float("nan")):
+                    with self.subTest(write=write.__name__, field=field, value=value):
+                        with self.assertRaisesRegex(ValueError, f"{field} must be finite"):
+                            write(account_id=aid, **{**payload, field: value})
+        self.assertEqual(self.service.list_trade_events(account_id=aid)["total"], 0)
+        self.assertEqual(self.service.list_cash_ledger_events(account_id=aid)["total"], 0)
+        self.assertEqual(self.service.list_corporate_action_events(account_id=aid)["total"], 0)
+        # Zero fees/dividends and omitted optional fields remain valid.
+        for write, payload, _ in cases:
+            write(account_id=aid, **payload)
+        self.assertEqual(self.service.list_trade_events(account_id=aid)["total"], 1)
+        self.assertEqual(self.service.list_cash_ledger_events(account_id=aid)["total"], 1)
+        self.assertEqual(self.service.list_corporate_action_events(account_id=aid)["total"], 2)
+
     def test_current_snapshot_uses_realtime_price_when_close_missing(self) -> None:
         today = date.today()
         account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
@@ -136,7 +172,65 @@ class PortfolioServiceTestCase(unittest.TestCase):
         self.assertEqual(pos["price_provider"], "unit-test")
         self.assertTrue(pos["price_available"])
 
-    def test_current_snapshot_uses_close_before_realtime_fallback(self) -> None:
+    def test_current_snapshot_prefers_realtime_price_over_stale_close(self) -> None:
+        today = date.today()
+        account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=today,
+            side="buy",
+            quantity=10,
+            price=100,
+            market="cn",
+            currency="CNY",
+        )
+        self._save_close("600519", today - timedelta(days=1), 110.0)
+
+        with patch.object(PortfolioService, "_fetch_realtime_position_price", return_value=(125.0, "unit-test")):
+            snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=today, cost_method="fifo")
+
+        pos = snapshot["accounts"][0]["positions"][0]
+        self.assertAlmostEqual(pos["last_price"], 125.0, places=6)
+        self.assertAlmostEqual(pos["market_value_base"], 1250.0, places=6)
+        self.assertAlmostEqual(pos["unrealized_pnl_base"], 250.0, places=6)
+        self.assertEqual(pos["price_source"], "realtime_quote")
+        self.assertEqual(pos["price_provider"], "unit-test")
+        self.assertEqual(pos["price_date"], today.isoformat())
+        self.assertFalse(pos["price_stale"])
+        self.assertTrue(pos["price_available"])
+
+    def test_current_snapshot_prefers_realtime_price_over_same_day_close(self) -> None:
+        today = date.today()
+        account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=today,
+            side="buy",
+            quantity=10,
+            price=100,
+            market="cn",
+            currency="CNY",
+        )
+        self._save_close("600519", today, 118.0)
+
+        with patch.object(PortfolioService, "_fetch_realtime_position_price", return_value=(125.0, "unit-test")):
+            snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=today, cost_method="fifo")
+
+        pos = snapshot["accounts"][0]["positions"][0]
+        self.assertAlmostEqual(pos["last_price"], 125.0, places=6)
+        self.assertAlmostEqual(pos["market_value_base"], 1250.0, places=6)
+        self.assertAlmostEqual(pos["unrealized_pnl_base"], 250.0, places=6)
+        self.assertEqual(pos["price_source"], "realtime_quote")
+        self.assertEqual(pos["price_provider"], "unit-test")
+        self.assertEqual(pos["price_date"], today.isoformat())
+        self.assertFalse(pos["price_stale"])
+        self.assertTrue(pos["price_available"])
+
+    def test_current_snapshot_falls_back_to_close_when_realtime_unavailable(self) -> None:
         today = date.today()
         account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
         aid = account["id"]
@@ -155,7 +249,7 @@ class PortfolioServiceTestCase(unittest.TestCase):
         with patch.object(
             PortfolioService,
             "_fetch_realtime_position_price",
-            side_effect=AssertionError("close price should be used before realtime fallback"),
+            return_value=(None, None),
         ):
             snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=today, cost_method="fifo")
 
@@ -165,6 +259,166 @@ class PortfolioServiceTestCase(unittest.TestCase):
         self.assertAlmostEqual(pos["unrealized_pnl_base"], 180.0, places=6)
         self.assertEqual(pos["price_source"], "history_close")
         self.assertTrue(pos["price_available"])
+
+    def test_current_snapshot_can_skip_realtime_quote_for_fast_load(self) -> None:
+        today = date.today()
+        account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+        self.service.record_trade(
+            account_id=aid,
+            symbol="600519",
+            trade_date=today,
+            side="buy",
+            quantity=10,
+            price=100,
+            market="cn",
+            currency="CNY",
+        )
+        self._save_close("600519", today - timedelta(days=1), 118.0)
+
+        with patch.object(
+            PortfolioService,
+            "_fetch_realtime_position_price",
+            side_effect=AssertionError("fast portfolio snapshot should not fetch realtime quote"),
+        ):
+            snapshot = self.service.get_portfolio_snapshot(
+                account_id=aid,
+                as_of=today,
+                cost_method="fifo",
+                include_realtime=False,
+            )
+
+        pos = snapshot["accounts"][0]["positions"][0]
+        self.assertAlmostEqual(pos["last_price"], 118.0, places=6)
+        self.assertEqual(pos["price_source"], "history_close")
+        self.assertEqual(pos["price_date"], (today - timedelta(days=1)).isoformat())
+        self.assertTrue(pos["price_stale"])
+        self.assertTrue(pos["price_available"])
+
+    def test_current_snapshot_does_not_serialize_non_bulk_realtime_prefetch(self) -> None:
+        today = date.today()
+        account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+        for symbol in ["600519", "000001", "300750"]:
+            self.service.record_trade(
+                account_id=aid,
+                symbol=symbol,
+                trade_date=today,
+                side="buy",
+                quantity=10,
+                price=100,
+                market="cn",
+                currency="CNY",
+            )
+
+        fetch_state = {"active": 0, "max_active": 0}
+        lock = threading.Lock()
+        release = threading.Event()
+        called_symbols: list[str] = []
+        manager_instances: list[object] = []
+
+        class FakeDataFetcherManager:
+            def __init__(self) -> None:
+                self._fetcher_call_lock = threading.Lock()
+                manager_instances.append(self)
+
+            def get_realtime_quote(self, symbol: str, log_final_failure: bool = True) -> SimpleNamespace:
+                del log_final_failure
+                with self._fetcher_call_lock:
+                    with lock:
+                        called_symbols.append(symbol)
+                        fetch_state["active"] += 1
+                        fetch_state["max_active"] = max(fetch_state["max_active"], fetch_state["active"])
+                        if fetch_state["active"] >= 2:
+                            release.set()
+                    release.wait(timeout=1.0)
+                    with lock:
+                        fetch_state["active"] -= 1
+                    return SimpleNamespace(price=125.0, source="unit-test")
+
+        with patch("data_provider.base.DataFetcherManager", new=FakeDataFetcherManager):
+            snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=today, cost_method="fifo")
+
+        positions = snapshot["accounts"][0]["positions"]
+        self.assertEqual(len(positions), 3)
+        self.assertEqual(set(called_symbols), {position["symbol"] for position in positions})
+        self.assertGreaterEqual(len(manager_instances), 2)
+        self.assertGreaterEqual(fetch_state["max_active"], 2)
+        self.assertTrue(all(position["price_source"] == "realtime_quote" for position in positions))
+        self.assertTrue(all(position["price_provider"] == "unit-test" for position in positions))
+
+    def test_current_snapshot_does_not_serialize_when_bulk_prefetch_cache_misses(self) -> None:
+        """Bulk-prefetch path must not share a fetcher manager across workers.
+
+        Reproduces the #1803 regression where ``prefetch_realtime_quotes`` reports a
+        full-count result but per-symbol ``get_realtime_quote`` still issues a live
+        fetch (mixed markets / cache miss). Each worker must create its own manager
+        so manager-owned per-fetcher locks do not re-serialize the requests.
+        """
+
+        today = date.today()
+        account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
+        aid = account["id"]
+        symbols = ["600519", "000001", "300750", "601318", "002594", "600036"]
+        for symbol in symbols:
+            self.service.record_trade(
+                account_id=aid,
+                symbol=symbol,
+                trade_date=today,
+                side="buy",
+                quantity=10,
+                price=100,
+                market="cn",
+                currency="CNY",
+            )
+
+        fetch_state = {"active": 0, "max_active": 0}
+        lock = threading.Lock()
+        release = threading.Event()
+        manager_instances: list[object] = []
+        prefetch_calls: list[list[str]] = []
+
+        class FakeDataFetcherManager:
+            def __init__(self) -> None:
+                # Per-instance lock mirrors DataFetcherManager._call_fetcher_method,
+                # which serializes per-fetcher access through manager-owned locks.
+                self._fetcher_call_lock = threading.Lock()
+                manager_instances.append(self)
+
+            def prefetch_realtime_quotes(self, stock_codes: list) -> int:
+                prefetch_calls.append(list(stock_codes))
+                # Report a full-count bulk prefetch, simulating the optimistic
+                # "cache fully filled" signal the previous implementation trusted.
+                return len(stock_codes)
+
+            def get_realtime_quote(self, symbol: str, log_final_failure: bool = True) -> SimpleNamespace:
+                del log_final_failure
+                with self._fetcher_call_lock:
+                    with lock:
+                        fetch_state["active"] += 1
+                        fetch_state["max_active"] = max(fetch_state["max_active"], fetch_state["active"])
+                        if fetch_state["active"] >= 2:
+                            release.set()
+                    release.wait(timeout=2.0)
+                    with lock:
+                        fetch_state["active"] -= 1
+                    return SimpleNamespace(price=125.0, source="unit-test")
+
+        with patch("data_provider.base.DataFetcherManager", new=FakeDataFetcherManager):
+            snapshot = self.service.get_portfolio_snapshot(account_id=aid, as_of=today, cost_method="fifo")
+
+        positions = snapshot["accounts"][0]["positions"]
+        self.assertEqual(len(positions), len(symbols))
+        # Bulk prefetch path must still be exercised for large batches.
+        self.assertEqual(len(prefetch_calls), 1)
+        self.assertEqual(len(prefetch_calls[0]), len(symbols))
+        # One manager warmed the cache; each per-symbol worker created its own.
+        self.assertGreaterEqual(len(manager_instances), len(symbols) + 1)
+        # Per-worker independent managers must allow real concurrency even when
+        # the bulk prefetch claims a full cache fill.
+        self.assertGreaterEqual(fetch_state["max_active"], 2)
+        self.assertTrue(all(position["price_source"] == "realtime_quote" for position in positions))
+        self.assertTrue(all(position["price_provider"] == "unit-test" for position in positions))
 
     def test_historical_snapshot_marks_missing_price_without_cost_fallback(self) -> None:
         account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")
@@ -286,6 +540,74 @@ class PortfolioServiceTestCase(unittest.TestCase):
                 self.assertAlmostEqual(position["market_value_base"], close * 10, places=6)
                 self.assertAlmostEqual(position["unrealized_pnl_base"], close * 10 - 1000, places=6)
                 self.assertAlmostEqual(position["unrealized_pnl_pct"], (close * 10 - 1000) / 1000 * 100, places=6)
+                self.assertEqual(position["data_quality"], "ok")
+                self.assertEqual(position["limitations"], [])
+
+    def test_jp_kr_portfolio_snapshot_marks_partial_valuation_boundaries(self) -> None:
+        for market, currency, symbol, close in [
+            ("jp", "JPY", "7203.T", 3000.0),
+            ("kr", "KRW", "005930.KS", 70000.0),
+        ]:
+            with self.subTest(market=market):
+                aid = self._create_account_with_position(
+                    market=market,
+                    currency=currency,
+                    symbol=symbol,
+                    close=close,
+                )
+
+                snapshot = self.service.get_portfolio_snapshot(
+                    account_id=aid,
+                    as_of=date(2026, 1, 3),
+                    cost_method="fifo",
+                )
+                account = snapshot["accounts"][0]
+                position = account["positions"][0]
+
+                self.assertEqual(account["market"], market)
+                self.assertEqual(account["base_currency"], currency)
+                self.assertEqual(account["data_quality"], "partial")
+                self.assertEqual(
+                    account["limitations"],
+                    [
+                        "realtime_quote_best_effort",
+                        "fx_and_cost_basis_partial",
+                        "sector_and_risk_metrics_limited",
+                    ],
+                )
+                self.assertEqual(position["symbol"], symbol)
+                self.assertEqual(position["data_quality"], "partial")
+                self.assertIn("fx_and_cost_basis_partial", position["limitations"])
+
+    def test_aggregate_snapshot_marks_partial_when_any_account_has_limitations(self) -> None:
+        self._create_account_with_position(
+            market="cn",
+            currency="CNY",
+            symbol="600519",
+            close=120.0,
+        )
+        self._create_account_with_position(
+            market="jp",
+            currency="JPY",
+            symbol="7203.T",
+            close=3000.0,
+        )
+
+        snapshot = self.service.get_portfolio_snapshot(
+            as_of=date(2026, 1, 3),
+            cost_method="fifo",
+        )
+
+        self.assertEqual(snapshot["account_count"], 2)
+        self.assertEqual(snapshot["data_quality"], "partial")
+        self.assertEqual(
+            snapshot["limitations"],
+            [
+                "realtime_quote_best_effort",
+                "fx_and_cost_basis_partial",
+                "sector_and_risk_metrics_limited",
+            ],
+        )
 
     def test_snapshot_marks_stale_close_and_missing_price(self) -> None:
         aid = self._create_account_with_position(

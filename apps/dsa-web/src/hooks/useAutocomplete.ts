@@ -4,10 +4,10 @@
  * Manage autocomplete interaction logic
  */
 
-import { useState, useCallback, useRef, useEffect } from "react";
-import type { StockIndexItem, StockSuggestion } from "../types/stockIndex";
-import { searchStocks } from "../utils/searchStocks";
-import { SEARCH_CONFIG } from "../utils/stockIndexFields";
+import { useState, useCallback, useRef, useEffect } from 'react';
+import type { StockIndexItem, StockSuggestion } from '../types/stockIndex';
+import { searchStocks } from '../utils/searchStocks';
+import { SEARCH_CONFIG } from '../utils/stockIndexFields';
 
 export interface UseAutocompleteOptions {
   /** Minimum query length */
@@ -38,7 +38,7 @@ export interface UseAutocompleteResult {
   /** Select suggestion item */
   handleSelect: (suggestion: StockSuggestion) => void;
   /** Close suggestions list */
-  close: () => void;
+  close: (options?: { cancelPendingSearch?: boolean }) => void;
   /** Reset state */
   reset: () => void;
   /** Whether IME is composing */
@@ -60,7 +60,7 @@ export interface UseAutocompleteResult {
  */
 export function useAutocomplete(
   index: StockIndexItem[],
-  options: UseAutocompleteOptions = {},
+  options: UseAutocompleteOptions = {}
 ): UseAutocompleteResult {
   const {
     minLength = SEARCH_CONFIG.MIN_QUERY_LENGTH,
@@ -68,7 +68,7 @@ export function useAutocomplete(
     limit = SEARCH_CONFIG.DEFAULT_LIMIT,
   } = options;
 
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useState('');
   const [suggestions, setSuggestions] = useState<StockSuggestion[]>([]);
   const [isOpen, setIsOpen] = useState(false);
   const [highlightedIndex, setHighlightedIndex] = useState<number>(-1);
@@ -79,77 +79,78 @@ export function useAutocomplete(
   // Use ref to store debounce timer
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  const clearDebounceTimer = useCallback(() => {
+    if (debounceTimerRef.current !== null) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+  }, []);
+
   // Search function (debounced)
-  const search = useCallback(
-    (q: string) => {
-      if (runtimeFallback) {
-        return;
-      }
+  const search = useCallback((q: string) => {
+    if (runtimeFallback) {
+      return;
+    }
 
-      if (q.length < minLength) {
-        setSuggestions([]);
-        setIsOpen(false);
-        setHighlightedIndex(-1);
-        return;
-      }
+    if (q.length < minLength) {
+      setSuggestions([]);
+      setIsOpen(false);
+      setHighlightedIndex(-1);
+      return;
+    }
 
-      try {
-        const results = searchStocks(q, index, { limit });
-        setSuggestions(results);
-        setIsOpen(results.length > 0);
-        setHighlightedIndex(-1);
-      } catch (caught) {
-        const runtimeError =
-          caught instanceof Error
-            ? caught
-            : new Error("Autocomplete search failed");
-        console.error(
-          "Autocomplete search failed. Falling back to plain input.",
-          runtimeError,
-        );
-        setError(runtimeError);
-        setRuntimeFallback(true);
-        setSuggestions([]);
-        setIsOpen(false);
-        setHighlightedIndex(-1);
-      }
-    },
-    [index, minLength, limit, runtimeFallback],
-  );
+    try {
+      const results = searchStocks(q, index, { limit });
+      setSuggestions(results);
+      setIsOpen(results.length > 0);
+      setHighlightedIndex(-1);
+    } catch (caught) {
+      const runtimeError = caught instanceof Error ? caught : new Error('Autocomplete search failed');
+      console.error('Autocomplete search failed. Falling back to plain input.', runtimeError);
+      setError(runtimeError);
+      setRuntimeFallback(true);
+      setSuggestions([]);
+      setIsOpen(false);
+      setHighlightedIndex(-1);
+    }
+  }, [index, minLength, limit, runtimeFallback]);
 
   // Input handling (with debounce)
-  const handleInputChange = useCallback(
-    (value: string) => {
-      setQuery(value);
+  const handleInputChange = useCallback((value: string) => {
+    setQuery(value);
+    clearDebounceTimer();
 
-      // Clear previous timer
-      if (debounceTimerRef.current) {
-        clearTimeout(debounceTimerRef.current);
-      }
+    if (runtimeFallback) {
+      return;
+    }
 
-      if (runtimeFallback) {
-        return;
-      }
+    if (value.trim().length < minLength) {
+      setSuggestions([]);
+      setIsOpen(false);
+      setHighlightedIndex(-1);
+      return;
+    }
 
-      // Set new timer
-      debounceTimerRef.current = setTimeout(() => {
-        search(value);
-      }, debounceMs);
-    },
-    [search, debounceMs, runtimeFallback],
-  );
+    // Set new timer
+    debounceTimerRef.current = setTimeout(() => {
+      debounceTimerRef.current = null;
+      search(value);
+    }, debounceMs);
+  }, [clearDebounceTimer, search, debounceMs, minLength, runtimeFallback]);
 
   // Select suggestion item
   const handleSelect = useCallback((suggestion: StockSuggestion) => {
+    clearDebounceTimer();
     setQuery(suggestion.displayCode);
     setIsOpen(false);
     setSuggestions([]);
     setHighlightedIndex(-1);
-  }, []);
+  }, [clearDebounceTimer]);
 
   // Highlight previous item
   const highlightPrevious = useCallback(() => {
-    setHighlightedIndex((prev) => {
+    if (suggestions.length === 0) return;
+    setHighlightedIndex(prev => {
       if (prev <= 0) return suggestions.length - 1;
       return prev - 1;
     });
@@ -157,34 +158,33 @@ export function useAutocomplete(
 
   // Highlight next item
   const highlightNext = useCallback(() => {
-    setHighlightedIndex((prev) => {
+    if (suggestions.length === 0) return;
+    setHighlightedIndex(prev => {
       if (prev >= suggestions.length - 1) return 0;
       return prev + 1;
     });
   }, [suggestions.length]);
 
   // Close dropdown
-  const close = useCallback(() => {
+  const close = useCallback((options?: { cancelPendingSearch?: boolean }) => {
+    if (options?.cancelPendingSearch !== false) {
+      clearDebounceTimer();
+    }
     setIsOpen(false);
     setHighlightedIndex(-1);
-  }, []);
+  }, [clearDebounceTimer]);
 
   // Reset
   const reset = useCallback(() => {
-    setQuery("");
+    clearDebounceTimer();
+    setQuery('');
     setSuggestions([]);
     setIsOpen(false);
     setHighlightedIndex(-1);
-  }, []);
+  }, [clearDebounceTimer]);
 
   // Cleanup timer (on component unmount)
-  useEffect(() => {
-    return () => {
-      if (debounceTimerRef.current) {
-        clearTimeout(debounceTimerRef.current);
-      }
-    };
-  }, []);
+  useEffect(() => clearDebounceTimer, [clearDebounceTimer]);
 
   return {
     query,

@@ -1,35 +1,28 @@
-import type React from "react";
+import type React from 'react';
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
-  createContext,
-  useCallback,
-  useContext,
-  useEffect,
-  useState,
-} from "react";
-import {
+  createLocalizedParsedApiError,
   createParsedApiError,
   getParsedApiError,
+  localizeParsedApiError,
   type ParsedApiError,
-} from "../api/error";
-import { authApi } from "../api/auth";
-import { useStockPoolStore } from "../stores";
+} from '../api/error';
+import { authApi } from '../api/auth';
+import { useStockPoolStore } from '../stores';
 
 type AuthContextValue = {
   authEnabled: boolean;
   loggedIn: boolean;
   passwordSet: boolean;
   passwordChangeable: boolean;
-  setupState: "enabled" | "password_retained" | "no_password";
+  setupState: 'enabled' | 'password_retained' | 'no_password';
   isLoading: boolean;
   loadError: ParsedApiError | null;
-  login: (
-    password: string,
-    passwordConfirm?: string,
-  ) => Promise<{ success: boolean; error?: ParsedApiError }>;
+  login: (password: string, passwordConfirm?: string) => Promise<{ success: boolean; error?: ParsedApiError }>;
   changePassword: (
     currentPassword: string,
     newPassword: string,
-    newPasswordConfirm: string,
+    newPasswordConfirm: string
   ) => Promise<{ success: boolean; error?: ParsedApiError }>;
   logout: () => Promise<void>;
   refreshStatus: () => Promise<void>;
@@ -40,12 +33,16 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 function extractLoginError(err: unknown): ParsedApiError {
   const parsed = getParsedApiError(err);
   if (parsed.status === 429) {
-    return createParsedApiError({
-      title: "登录尝试过于频繁",
-      message: "尝试次数过多，请稍后再试。",
-      rawMessage: parsed.rawMessage,
-      status: parsed.status,
-      category: parsed.category,
+    return createLocalizedParsedApiError((language) => {
+      const localized = localizeParsedApiError(parsed, language);
+      const isEnglish = language === 'en';
+      return createParsedApiError({
+        title: isEnglish ? 'Too many login attempts' : '登录尝试过于频繁',
+        message: isEnglish ? 'Too many attempts. Please try again later.' : '尝试次数过多，请稍后再试。',
+        rawMessage: localized.rawMessage,
+        status: localized.status,
+        category: localized.category,
+      });
     });
   }
   return parsed;
@@ -56,17 +53,34 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loggedIn, setLoggedIn] = useState(false);
   const [passwordSet, setPasswordSet] = useState(false);
   const [passwordChangeable, setPasswordChangeable] = useState(false);
-  const [setupState, setSetupState] = useState<
-    "enabled" | "password_retained" | "no_password"
-  >("no_password");
+  const [setupState, setSetupState] = useState<'enabled' | 'password_retained' | 'no_password'>('no_password');
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState<ParsedApiError | null>(null);
+  const mountedRef = useRef(true);
+  const statusRequestIdRef = useRef(0);
+  const loginPromiseRef = useRef<Promise<{ success: boolean; error?: ParsedApiError }> | null>(null);
+  const loginCredentialsKeyRef = useRef<string | null>(null);
+  const loginRequestIdRef = useRef(0);
+  const logoutPromiseRef = useRef<Promise<void> | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      statusRequestIdRef.current += 1;
+      loginRequestIdRef.current += 1;
+    };
+  }, []);
 
   const fetchStatus = useCallback(async () => {
+    const requestId = statusRequestIdRef.current + 1;
+    statusRequestIdRef.current = requestId;
+    const isLatestRequest = () => mountedRef.current && statusRequestIdRef.current === requestId;
     setIsLoading(true);
     setLoadError(null);
     try {
       const status = await authApi.getStatus();
+      if (!isLatestRequest()) return;
       setAuthEnabled(status.authEnabled);
       setLoggedIn(status.loggedIn);
       setPasswordSet(status.passwordSet ?? false);
@@ -76,15 +90,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         useStockPoolStore.getState().resetDashboardState();
       }
     } catch (err) {
+      if (!isLatestRequest()) return;
       setLoadError(getParsedApiError(err));
       setAuthEnabled(false);
       setLoggedIn(false);
       setPasswordSet(false);
       setPasswordChangeable(false);
-      setSetupState("no_password");
+      setSetupState('no_password');
       useStockPoolStore.getState().resetDashboardState();
     } finally {
-      setIsLoading(false);
+      if (isLatestRequest()) {
+        setIsLoading(false);
+      }
     }
   }, []);
 
@@ -95,52 +112,78 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const login = useCallback(
     async (
       password: string,
-      passwordConfirm?: string,
+      passwordConfirm?: string
     ): Promise<{ success: boolean; error?: ParsedApiError }> => {
-      try {
-        await authApi.login(password, passwordConfirm);
-        await fetchStatus();
-        return { success: true };
-      } catch (err: unknown) {
-        return { success: false, error: extractLoginError(err) };
+      const credentialsKey = JSON.stringify([password, passwordConfirm ?? null]);
+      if (loginPromiseRef.current && loginCredentialsKeyRef.current === credentialsKey) {
+        return loginPromiseRef.current;
       }
+      const requestId = ++loginRequestIdRef.current;
+      const pending = (async () => {
+        try {
+          await authApi.login(password, passwordConfirm);
+          if (mountedRef.current) {
+            await fetchStatus();
+          }
+          return { success: true };
+        } catch (err: unknown) {
+          return { success: false, error: extractLoginError(err) };
+        } finally {
+          if (loginRequestIdRef.current === requestId) {
+            loginPromiseRef.current = null;
+            loginCredentialsKeyRef.current = null;
+          }
+        }
+      })();
+      loginPromiseRef.current = pending;
+      loginCredentialsKeyRef.current = credentialsKey;
+      return pending;
     },
-    [fetchStatus],
+    [fetchStatus]
   );
 
   const changePassword = useCallback(
     async (
       currentPassword: string,
       newPassword: string,
-      newPasswordConfirm: string,
+      newPasswordConfirm: string
     ): Promise<{ success: boolean; error?: ParsedApiError }> => {
       try {
-        await authApi.changePassword(
-          currentPassword,
-          newPassword,
-          newPasswordConfirm,
-        );
+        await authApi.changePassword(currentPassword, newPassword, newPasswordConfirm);
         return { success: true };
       } catch (err: unknown) {
         return { success: false, error: getParsedApiError(err) };
       }
     },
-    [],
+    []
   );
 
   const logout = useCallback(async () => {
-    let logoutError: unknown = null;
-    try {
-      await authApi.logout();
-    } catch (err) {
-      logoutError = err;
-    } finally {
-      await fetchStatus();
+    if (logoutPromiseRef.current) {
+      return logoutPromiseRef.current;
     }
+    const pending = (async () => {
+      let logoutError: unknown = null;
+      try {
+        try {
+          await authApi.logout();
+        } catch (err) {
+          logoutError = err;
+        } finally {
+          if (mountedRef.current) {
+            await fetchStatus();
+          }
+        }
 
-    if (logoutError && getParsedApiError(logoutError).status !== 401) {
-      throw logoutError;
-    }
+        if (logoutError && getParsedApiError(logoutError).status !== 401) {
+          throw logoutError;
+        }
+      } finally {
+        logoutPromiseRef.current = null;
+      }
+    })();
+    logoutPromiseRef.current = pending;
+    return pending;
   }, [fetchStatus]);
 
   return (
@@ -168,7 +211,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 export function useAuth(): AuthContextValue {
   const ctx = useContext(AuthContext);
   if (!ctx) {
-    throw new Error("useAuth must be used within AuthProvider");
+    throw new Error('useAuth must be used within AuthProvider');
   }
   return ctx;
 }

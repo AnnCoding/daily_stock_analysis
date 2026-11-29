@@ -1,6 +1,6 @@
 {
   "name": "daily-stock-analysis-desktop",
-  "version": "3.16.0",
+  "version": "3.21.0",
   "private": true,
   "main": "main.js",
   "scripts": {
@@ -21,6 +21,7 @@
     "directories": {
       "output": "dist"
     },
+    "afterPack": "scripts/afterPackMacos.js",
     "files": [
       "main.js",
       "preload.js",
@@ -38,6 +39,7 @@
     ],
     "win": {
       "target": "nsis",
+      "artifactName": "daily-stock-analysis-windows-installer-v${version}.${ext}",
       "publish": [
         {
           "provider": "github",
@@ -53,7 +55,13 @@
       "include": "installer.nsh"
     },
     "mac": {
+      "identity": null,
+      "hardenedRuntime": false,
       "target": "dmg"
     }
+  },
+  "overrides": {
+    "builder-util-runtime": "9.7.0",
+    "js-yaml": "4.3.1"
   }
 }

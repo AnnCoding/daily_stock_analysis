@@ -12,6 +12,7 @@ from datetime import datetime
 import re
 
 from src.config import Config
+from src.formatters import strip_hidden_markdown_metadata
 
 
 logger = logging.getLogger(__name__)
@@ -60,13 +61,14 @@ class Serverchan3Sender:
             是否发送成功
         """
         if not self._serverchan3_sendkey:
-            logger.warning("Server酱3 SendKey 未配置，跳过推送")
+            logger.warning("ServerChan3 SendKey not configured, skipping notification")
             return False
 
         # 处理消息标题
         if title is None:
             date_str = datetime.now().strftime('%Y-%m-%d')
             title = f"📈 股票分析报告 - {date_str}"
+        sanitized_content = strip_hidden_markdown_metadata(content).strip()
 
         try:
             # 根据 sendkey 格式构造 URL
@@ -85,7 +87,7 @@ class Serverchan3Sender:
             # 构建请求参数
             params = {
                 'title': title,
-                'desp': content,
+                'desp': sanitized_content,
                 'options': {}
             }
 
@@ -97,15 +99,15 @@ class Serverchan3Sender:
 
             if response.status_code == 200:
                 result = response.json()
-                logger.info(f"Server酱3 消息发送成功: {result}")
+                logger.info(f"ServerChan3 message sent successfully: {result}")
                 return True
             else:
-                logger.error(f"Server酱3 请求失败: HTTP {response.status_code}")
-                logger.error(f"响应内容: {response.text}")
+                logger.error(f"ServerChan3 request failed: HTTP {response.status_code}")
+                logger.error(f"Response body: {response.text}")
                 return False
 
         except Exception as e:
-            logger.error(f"发送 Server酱3 消息失败: {e}")
+            logger.error(f"Failed to send ServerChan3 message: {e}")
             import traceback
             logger.debug(traceback.format_exc())
             return False
