@@ -69,6 +69,12 @@
 
 {{ market_snapshot(result) }}
 
+{% if result.sector_position %}
+### 🏷️ {{ labels.sector_position_label }}
+
+{{ result.sector_position }}
+
+{% endif %}
 {% if data_persp %}
 ### 📊 {{ labels.data_perspective_heading }}
 

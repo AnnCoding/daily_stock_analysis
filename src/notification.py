@@ -1022,7 +1022,16 @@ class NotificationService(
                     ])
 
                 self._append_market_snapshot(report_lines, result)
-                
+
+                # ========== 所属板块 ==========
+                if getattr(result, 'sector_position', ''):
+                    report_lines.extend([
+                        f"### 🏷️ {labels['sector_position_label']}",
+                        "",
+                        result.sector_position,
+                        "",
+                    ])
+
                 # ========== 数据透视 ==========
                 data_persp = dashboard.get('data_perspective', {}) if dashboard else {}
                 if data_persp:

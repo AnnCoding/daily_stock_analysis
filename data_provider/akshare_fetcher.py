@@ -1964,6 +1964,24 @@ class AkshareFetcher(BaseFetcher):
             
         return stats
 
+    def get_belong_board(self, stock_code: str) -> Optional[pd.DataFrame]:
+        """获取个股所属行业板块（新浪板块反查，非东方财富 fallback）。
+
+        东方财富 get_belong_board 故障时由 DataFetcherManager.get_belong_boards
+        自动 fallback 到此处。返回 DataFrame（列 ``板块``），由上层
+        _normalize_belong_boards 归一化为 [{name, ...}]。
+        """
+        try:
+            from src.services.sector_resolver import get_sectors
+
+            sectors = get_sectors(stock_code)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("[AkshareFetcher] 新浪板块反查失败 %s: %s", stock_code, e)
+            return None
+        if not sectors:
+            return None
+        return pd.DataFrame({"板块": sectors})
+
     def get_sector_rankings(self, n: int = 5) -> Optional[Tuple[List[Dict], List[Dict]]]:
         """
         获取行业板块涨跌榜

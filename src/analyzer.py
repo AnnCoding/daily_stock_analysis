@@ -2557,6 +2557,34 @@ class GeminiAnalyzer:
 > 资金流向只能作为价格位置的过滤器：接近压力且主力流出时不得追买；接近支撑且未放量跌破时，优先判断为持有观察、震荡或洗盘观察。
 """
 
+        # 所属板块（A 股板块归属，免费数据源；CN-only，缺失则不注入、不编造）
+        belong_boards = (
+            fundamental_context.get("belong_boards")
+            if isinstance(fundamental_context, dict)
+            else []
+        )
+        if isinstance(belong_boards, list) and belong_boards:
+            board_rows = []
+            for _b in belong_boards:
+                if not isinstance(_b, dict):
+                    continue
+                _name = str(_b.get("name", "")).strip()
+                if not _name:
+                    continue
+                _code = str(_b.get("code", "")).strip() if _b.get("code") else "—"
+                _btype = str(_b.get("type", "")).strip() if _b.get("type") else "—"
+                board_rows.append(f"| {_name} | {_code} | {_btype} |")
+            if board_rows:
+                _board_table = "\n".join(board_rows)
+                prompt += f"""
+### 所属板块（行业归属与共振参考）
+| 板块名称 | 板块代码 | 类型 |
+|----------|----------|------|
+{_board_table}
+
+> 请结合上述所属板块，在 sector_position 字段给出板块地位与行业趋势判断（是否板块龙头、与板块是否共振、板块整体强弱）。若无明确板块归属，请如实说明，禁止编造。
+"""
+
         # 添加筹码分布数据
         if 'chip' in context:
             chip = context['chip']

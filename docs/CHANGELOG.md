@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [修复] Yahoo Finance 将无前缀五位港股代码转换为 .HK，避免错误查询深市代码。
+
 <!-- 新条目格式：- [类型] 描述（类型取值：新功能/改进/修复/文档/测试/chore）-->
 <!-- 每条独立一行追加到本段末尾，无需分类标题，合并时冲突最小 -->
 
@@ -32,6 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - [文档] 更新多语言 README 首页浅色工作台 GIF，并精简功能特性表，保留原有赞助商、快速开始和推送效果结构。
 - [新功能] 通知网关新增默认关闭的进程内降噪配置，支持去重、冷却、静默时段和最低严重级别，并将每日摘要开关标记为预留能力。
 - [文档] 恢复多语言 README 新闻源配置表中推荐项的加粗样式，统一相关项目章节层级，并精简顶部导航、联系文案和尾部展示。
+- [新功能] 接入趋势动物（TrendTrader）API，新增「温转热 A 股 + 全局强度」定时选股推送机器人：每交易日扫描预置组合成分、按强度筛选（含所属板块温度强度）、状态变化时经独立飞书 webhook 推送；计费以官方 `getSnapshotColumnBilling` 实时返回为准，默认关闭（`TRENDTRADER_ENABLED`）。详见 `docs/trendtrader-integration.md`。
+- [新功能] 分析报告新增「所属板块」一节：将已有的板块归属数据（`belong_boards`）注入 LLM 提示词并渲染 `sector_position`，A 股 simple/完整报告均展示板块地位与行业趋势；非 A 股或数据缺失时不显示、不编造。
+- [改进] 所属板块新增新浪行业板块作为非东方财富 fallback（`AkshareFetcher.get_belong_board` + `src/services/sector_resolver.py`，反查缓存），东方财富接口故障时自动兜底，避免板块数据单点依赖。
 
 ## [3.16.0] - 2026-05-10
 

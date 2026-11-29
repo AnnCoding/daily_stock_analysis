@@ -609,6 +609,23 @@ class Config:
     longbridge_access_token: Optional[str] = None
     longbridge_oauth_client_id: Optional[str] = None
 
+    # === 趋势动物 (TrendTrader) 选股机器人 ===
+    # 第三方趋势交易 API：每交易日扫描「温转热A股」组合成分，按强度筛选后推送
+    trendtrader_api_key: Optional[str] = None
+    trendtrader_base_url: str = "https://www.trendtrader.cn/apiData/data"
+    trendtrader_enabled: bool = False  # 默认关闭，opt-in
+    trendtrader_hot_pool_tmid: int = 622466  # 「温转热(A股)」预置组合
+    trendtrader_strength_field: str = "trendStrengthGlobalCurr"  # 全局强度(0-100)，有区分度
+    trendtrader_strength_threshold: float = 90.0
+    trendtrader_pool_max_size: int = 20  # 选股池上限
+    trendtrader_show_sector: bool = True  # 是否附板块温度强度
+    trendtrader_scan_time: str = "17:30"  # 每交易日扫描时间(A股数据 16:36 更新后)
+    trendtrader_balance_warn_threshold: float = 2.0  # 余额低于此值告警/暂停
+    # 趋势选股专用飞书自定义机器人 webhook（与日常分析 bot 完全分开，独立 URL）
+    trend_feishu_webhook_url: Optional[str] = None
+    trend_feishu_webhook_secret: Optional[str] = None  # 加签校验（可选）
+    trend_feishu_webhook_keyword: Optional[str] = None  # 关键词校验（可选）
+
     # === AI 分析配置 ===
     # LiteLLM unified model config (provider/model format, e.g. gemini/gemini-3.1-pro-preview)
     litellm_model: str = ""  # Primary model; must include provider prefix when set explicitly
@@ -1357,6 +1374,33 @@ class Config:
             longbridge_app_secret=os.getenv('LONGBRIDGE_APP_SECRET') or None,
             longbridge_access_token=os.getenv('LONGBRIDGE_ACCESS_TOKEN') or None,
             longbridge_oauth_client_id=os.getenv('LONGBRIDGE_OAUTH_CLIENT_ID') or None,
+            trendtrader_api_key=os.getenv('TRENDTRADER_API_KEY') or None,
+            trendtrader_base_url=(os.getenv('TRENDTRADER_BASE_URL')
+                                  or "https://www.trendtrader.cn/apiData/data"),
+            trendtrader_enabled=parse_env_bool(os.getenv('TRENDTRADER_ENABLED'), default=False),
+            trendtrader_hot_pool_tmid=parse_env_int(
+                os.getenv('TRENDTRADER_HOT_POOL_TMID'), 622466,
+                field_name='TRENDTRADER_HOT_POOL_TMID', minimum=1,
+            ),
+            trendtrader_strength_field=(os.getenv('TRENDTRADER_STRENGTH_FIELD')
+                                        or "trendStrengthGlobalCurr"),
+            trendtrader_strength_threshold=parse_env_float(
+                os.getenv('TRENDTRADER_STRENGTH_THRESHOLD'), 90.0,
+                field_name='TRENDTRADER_STRENGTH_THRESHOLD', minimum=0.0, maximum=100.0,
+            ),
+            trendtrader_pool_max_size=parse_env_int(
+                os.getenv('TRENDTRADER_POOL_MAX_SIZE'), 20,
+                field_name='TRENDTRADER_POOL_MAX_SIZE', minimum=1, maximum=300,
+            ),
+            trendtrader_show_sector=parse_env_bool(os.getenv('TRENDTRADER_SHOW_SECTOR'), default=True),
+            trendtrader_scan_time=(os.getenv('TRENDTRADER_SCAN_TIME') or "17:30"),
+            trendtrader_balance_warn_threshold=parse_env_float(
+                os.getenv('TRENDTRADER_BALANCE_WARN_THRESHOLD'), 2.0,
+                field_name='TRENDTRADER_BALANCE_WARN_THRESHOLD', minimum=0.0,
+            ),
+            trend_feishu_webhook_url=os.getenv('TREND_FEISHU_WEBHOOK_URL') or None,
+            trend_feishu_webhook_secret=os.getenv('TREND_FEISHU_WEBHOOK_SECRET') or None,
+            trend_feishu_webhook_keyword=os.getenv('TREND_FEISHU_WEBHOOK_KEYWORD') or None,
             litellm_model=litellm_model,
             litellm_fallback_models=litellm_fallback_models,
             llm_temperature=resolve_unified_llm_temperature(litellm_model),

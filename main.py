@@ -958,6 +958,17 @@ def main() -> int:
         except Exception as e:
             logger.warning(f"[Main] 信号监控调度器启动失败: {e}")
 
+    # === 启动趋势动物选股池调度器（opt-in，需 TRENDTRADER_ENABLED=true）===
+    if start_serve:
+        try:
+            from src.config import get_config as _get_trend_config
+            if getattr(_get_trend_config(), 'trendtrader_enabled', False):
+                from src.services.trend_pool_scheduler import TrendPoolScheduler
+                _trend_scheduler = TrendPoolScheduler()
+                _trend_scheduler.start()
+        except Exception as e:
+            logger.warning(f"[Main] 趋势选股池调度器启动失败: {e}")
+
     # === 仅 Web 服务模式：不自动执行分析 ===
     if args.serve_only:
         logger.info("模式: 仅 Web 服务")

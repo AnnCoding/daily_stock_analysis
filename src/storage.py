@@ -669,6 +669,55 @@ class AlertSubscription(Base):
     )
 
 
+class TrendPoolDaily(Base):
+    """
+    趋势动物选股池日表
+
+    每个 A 股交易日的选股池快照：温转热A股中按强度筛选后的标的，
+    及其所属行业板块的温度/强度。用于「相比昨日的状态更新」对比。
+    """
+    __tablename__ = 'trend_pool_daily'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+
+    # 数据日期（趋势动物 asOfDate）
+    as_of_date = Column(Date, nullable=False, index=True)
+
+    # 标的（股票）
+    tm_id = Column(Integer, nullable=False)
+    ticker_name = Column(String(64), nullable=False)
+    ticker_symbol = Column(String(32))
+    strength_global = Column(Float)     # 全局强度（0-100，筛选用）
+    temperature = Column(String(16))    # 温度档位词（热/沸/温/...）
+
+    # 所属行业板块（industryTmId 缺失时为空，不编造）
+    industry_tm_id = Column(Integer, nullable=True)
+    industry_name = Column(String(64), nullable=True)
+    sector_temperature = Column(String(16), nullable=True)
+    sector_strength_global = Column(Float, nullable=True)
+
+    created_at = Column(DateTime, default=datetime.now)
+
+    __table_args__ = (
+        UniqueConstraint('as_of_date', 'tm_id', name='uq_trend_pool_date_tm'),
+        Index('ix_trend_pool_date', 'as_of_date'),
+    )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            'as_of_date': self.as_of_date,
+            'tm_id': self.tm_id,
+            'ticker_name': self.ticker_name,
+            'ticker_symbol': self.ticker_symbol,
+            'strength_global': self.strength_global,
+            'temperature': self.temperature,
+            'industry_tm_id': self.industry_tm_id,
+            'industry_name': self.industry_name,
+            'sector_temperature': self.sector_temperature,
+            'sector_strength_global': self.sector_strength_global,
+        }
+
+
 class DatabaseManager:
     """
     数据库管理器 - 单例模式
@@ -900,6 +949,59 @@ class DatabaseManager:
         finally:
             session.close()
     
+    def save_trend_pool_daily(
+        self, as_of_date: date, entries: List[Dict[str, Any]]
+    ) -> int:
+        """覆盖式写入某日选股池：先清该日旧记录再批量插入。返回写入条数。"""
+        if not entries:
+            return 0
+        with self.session_scope() as session:
+            session.execute(
+                delete(TrendPoolDaily).where(
+                    TrendPoolDaily.as_of_date == as_of_date
+                )
+            )
+            for e in entries:
+                session.add(
+                    TrendPoolDaily(
+                        as_of_date=as_of_date,
+                        tm_id=e.get("tm_id"),
+                        ticker_name=e.get("ticker_name"),
+                        ticker_symbol=e.get("ticker_symbol"),
+                        strength_global=e.get("strength_global"),
+                        temperature=e.get("temperature"),
+                        industry_tm_id=e.get("industry_tm_id"),
+                        industry_name=e.get("industry_name"),
+                        sector_temperature=e.get("sector_temperature"),
+                        sector_strength_global=e.get("sector_strength_global"),
+                    )
+                )
+        return len(entries)
+
+    def get_trend_pool_daily(self, as_of_date: date) -> List[Dict[str, Any]]:
+        """读取某日选股池（按全局强度降序）。"""
+        with self.get_session() as session:
+            rows = (
+                session.execute(
+                    select(TrendPoolDaily)
+                    .where(TrendPoolDaily.as_of_date == as_of_date)
+                    .order_by(desc(TrendPoolDaily.strength_global))
+                )
+                .scalars()
+                .all()
+            )
+            return [r.to_dict() for r in rows]
+
+    def get_latest_trend_pool(self) -> Optional[Tuple[date, List[Dict[str, Any]]]]:
+        """读取最近一个有记录交易日的选股池（用于 diff），返回 (date, entries) 或 None。"""
+        with self.get_session() as session:
+            latest_date = session.execute(
+                select(func.max(TrendPoolDaily.as_of_date))
+            ).scalar_one_or_none()
+        if latest_date is None:
+            return None
+        return latest_date, self.get_trend_pool_daily(latest_date)
+
     def has_today_data(self, code: str, target_date: Optional[date] = None) -> bool:
         """
         检查是否已有指定日期的数据

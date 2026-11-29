@@ -42,6 +42,11 @@
 - 💼 **持仓者**: {{ pos_advice.get('has_position', '继续持有')[:50] }}{{ '...' if pos_advice.get('has_position', '继续持有')|length > 50 else '' }}
 {% endif %}
 
+{% if result.sector_position %}
+#### 🏷️ 所属板块
+{{ result.sector_position }}
+{% endif %}
+
 #### 🎯 作战计划
 {% set sniper = battle.get('sniper_points') or {} %}
 {% if sniper.ideal_buy or sniper.stop_loss or sniper.take_profit %}

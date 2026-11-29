@@ -1054,6 +1054,29 @@ class StockAnalysisPipeline:
                     self._mark_trend_fallback_source(result)
             from src.agent.protocols import normalize_decision_signal
 
+            raw_sector = self._agent_dashboard_value(
+                dash,
+                nested_dashboard,
+                "sector_position",
+                scalar=True,
+                expect_text=True,
+            )
+            if not self._is_agent_field_missing(
+                raw_sector, scalar=True, expect_text=True
+            ):
+                result.sector_position = str(raw_sector)
+            # fallback：agent 未写板块时，用所属板块数据补齐（不编造）
+            if not result.sector_position:
+                try:
+                    _boards = self.fetcher_manager.get_belong_boards(code)
+                    _names = "、".join(
+                        b.get("name", "") for b in _boards if b.get("name")
+                    )
+                    if _names:
+                        result.sector_position = f"所属板块：{_names}"
+                except Exception as e:  # noqa: BLE001
+                    logger.debug("agent 路径板块 fallback 失败: %s", e)
+
             raw_decision = self._agent_dashboard_value(
                 dash,
                 nested_dashboard,
