@@ -81,7 +81,15 @@ class AnalyzeCommand(BotCommand):
             if item.lower() in type_keywords:
                 report_type = "full"
             else:
-                stock_items.append(item)
+                # 合并被空格拆开的 ETF/LOF 名称，例如 ["创业板", "ETF"] -> ["创业板ETF"]
+                if (
+                    item.upper() in ("ETF", "LOF")
+                    and stock_items
+                    and re.search(r'[\u4e00-\u9fff]', stock_items[-1])
+                ):
+                    stock_items[-1] = f"{stock_items[-1]}{item.upper()}"
+                else:
+                    stock_items.append(item)
 
         if not stock_items:
             return BotResponse.error_response("请输入股票代码、JJ+基金代码或指数名称")
@@ -259,6 +267,8 @@ class AnalyzeCommand(BotCommand):
         #    path (no structured target), including lowercase real tickers
         #    like ``usfd`` -> ``USFD``.
         upper = raw.upper()
+        if upper in ("ETF", "LOF"):
+            return None, f"无法识别标的: {raw}（请提供具体 ETF 名称或 6 位代码，如 创业板ETF 或 159915）"
         if (
             re.fullmatch(r"\d{6}", upper)
             or re.fullmatch(r"JJ\d{6}", upper)
